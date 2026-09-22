@@ -268,7 +268,7 @@ namespace ChillNetease.Plugin
 
                 // 构造游戏原生曲目对象（AudioClip 已就绪 → GetAudioClip 直接返回）
                 var audio = GameAudioInfo.CreateNormal(
-                    imp.Clip, AudioTag.Other,
+                    imp.Clip, PlaylistLink.NeteaseTag,
                     imp.Song.Name, imp.Song.ArtistName,
                     "netease_" + imp.Song.Id,
                     true, null, null);

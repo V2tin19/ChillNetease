@@ -20,7 +20,7 @@ namespace ChillNetease.Plugin
     {
         public const string PluginGuid = "com.haikisha.chillnetease";
         public const string PluginName = "Chill Netease";
-        public const string PluginVersion = "0.3.0";
+        public const string PluginVersion = "0.3.1";
 
         public static ManualLogSource StaticLogger;
 
@@ -164,6 +164,8 @@ namespace ChillNetease.Plugin
                 EnsureUiRenderer();
                 // 推进网易云歌曲导入状态机 + 面板输入（每帧，主线程）
                 MusicImporter.Pump();
+                // 消费后台取回的漫游FM 续播歌曲（主线程合并进播放列表）
+                PlaylistLink.PumpFm();
                 NeteaseUi.Tick();
                 // 确保游戏原生切歌按钮可交互（网易云歌曲可切歌）
                 MusicUiPatches.EnsureButtonsEnabled();

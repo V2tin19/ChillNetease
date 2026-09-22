@@ -66,6 +66,10 @@ namespace ChillNetease.Plugin
             // 绕过 100 首上限：直接加入内部列表
             allMusicList.Add(music);
 
+            // 单曲导入也归到「网易云」分类：先切分类，
+            // 保证之后游戏侧按分类重建播放列表时这首歌不会掉出去
+            PlaylistLink.EnsureNeteaseTag();
+
             // 同步加入当前播放列表与随机列表（保证游戏原生播放列表 UI 立即可见）
             var shuffleList = Traverse.Create(__instance)
                 .Field("shuffleList")

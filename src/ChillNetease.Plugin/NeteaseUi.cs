@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Runtime.InteropServices;
 using System.Text.RegularExpressions;
@@ -122,6 +123,9 @@ namespace ChillNetease.Plugin
         private static bool _restoreTried;
         /// <summary>漫游FM 会话标记（非真实歌单 id，用于区分"当前播放列表来自 FM"）。</summary>
         private const long FmPlaylistId = -1000;
+
+        /// <summary>漫游FM 每批歌曲数（接口单次只回 3 首，靠连调累积到这个数）。</summary>
+        private const int FmBatchSize = 10;
         private static bool _fmLoading;
         private static string _songsLoadError;
         private static readonly HashSet<long> _likedIds = new HashSet<long>();
@@ -143,6 +147,16 @@ namespace ChillNetease.Plugin
         private static GUIStyle _tabNormal;      // 分组标签：未选中（扁平深色）
         private static GUIStyle _tabSelected;    // 分组标签：选中（暖黄高亮，与歌曲选中行统一）
         private static bool _stylesReady;
+
+        // ---- 首帧渲染摊平（避免按 F6 时一次烘焙大量中文字形导致顿卡）----
+        /// <summary>预热中：面板刚打开时只画少量行，逐帧增加。</summary>
+        private static bool _warmupActive;
+        /// <summary>本帧允许绘制的行数（预热期间生效）。</summary>
+        private static int _warmupRows;
+        /// <summary>面板关闭时的字形预热进度（0..3，3 = 已完成）。</summary>
+        private static int _glyphWarmupStage;
+        /// <summary>首次进入 Render 的时刻（用于延迟启动预热，避开游戏加载期）。</summary>
+        private static float _glyphWarmupStartAt = -1f;
 
         private static void EnsureStyles()
         {
@@ -207,13 +221,33 @@ namespace ChillNetease.Plugin
 
         public static bool IsOpen => _windowOpen;
 
+        /// <summary>
+        /// 鼠标是否落在面板矩形内（面板未打开时恒为 false）。
+        /// 供输入拦截（InputBlockPatches）判定"这一击是否该被面板吃掉"——
+        /// 复用面板自己的坐标换算，保证"画出来的位置"和"拦截的位置"永远一致。
+        /// </summary>
+        public static bool IsPointerOverPanel()
+        {
+            if (!_windowOpen) return false;
+            if (!TryGetClientPoint(out var p)) return false;
+            return WindowRect.Contains(p);
+        }
+
         public static void Toggle()
         {
             _windowOpen = !_windowOpen;
             if (_windowOpen)
             {
+                // 首帧只画 3 行，之后每帧 +4 行（见 AdvanceWarmup）：
+                // 中文 IMGUI 是"按需烘焙字形"，一次画满整屏会把上百个新字形挤在一帧里，表现为顿几秒。
+                _warmupActive = true;
+                _warmupRows = 3;
                 // 打开时刷新本地导入歌单快照（含其他处增删后的最新状态）
                 if (PlaylistStore.Loaded) _imported = PlaylistStore.Snapshot();
+                // 打开面板时把游戏的音乐分类切回「网易云」：
+                // 用户之前在游戏里切去"原创/全部"听自带音乐后，从面板这里能一键切回来。
+                // 只在确实注入过歌单时做，避免无谓地动游戏的音乐列表。
+                if (PlaylistLink.InjectedCount > 0) PlaylistLink.EnsureNeteaseTag();
                 // 打开时按登录态决定视图：未登录 → 显示二维码登录
                 if (Plugin.Bridge != null && Plugin.Bridge.IsLoggedIn)
                 {
@@ -236,13 +270,46 @@ namespace ChillNetease.Plugin
             Plugin.LogInfo("[Netease] 面板 " + (_windowOpen ? "打开" : "关闭"));
         }
 
+        // ---------------- 主线程动作队列 ----------------
+
+        /// <summary>
+        /// 必须在主线程执行的动作（后台线程取完歌后回主线程注入用）。
+        /// Unity API（Time / GUI / 游戏对象）只能在主线程碰，后台 ContinueWith 里直接调用是竞态。
+        /// </summary>
+        private static readonly ConcurrentQueue<Action> _mainQueue = new ConcurrentQueue<Action>();
+
+        /// <summary>把动作排进主线程队列（Tick 里消费）。后台线程调用。</summary>
+        internal static void RunOnMain(Action action)
+        {
+            if (action != null) _mainQueue.Enqueue(action);
+        }
+
+        private static void DrainMainQueue()
+        {
+            while (_mainQueue.TryDequeue(out var action))
+            {
+                try { action(); }
+                catch (Exception ex) { Plugin.LogWarn("[Netease] 主线程任务异常: " + ex.Message); }
+            }
+        }
+
         /// <summary>每帧驱动（Harmony postfix 调用，主线程）。</summary>
         public static void Tick()
         {
+            // 先消费后台线程排进来的动作（Unity API 只能在主线程调用）
+            DrainMainQueue();
+
             // 面板位置：屏幕最上方、水平居中
             WindowRect.x = (Screen.width - WindowRect.width) / 2f;
             WindowRect.y = 10f;
 
+            // 输入遮挡层：Ensure 幂等（首次 Tick 创建），Sync 每帧跟随面板矩形。
+            // 必须在 WindowRect 更新之后同步，保证「画在哪就挡在哪」。
+            PanelBlocker.Ensure();
+            PanelBlocker.Sync(_windowOpen, WindowRect);
+            if (_windowOpen) PanelBlocker.Diagnose();
+
+            AdvanceWarmup();
             MusicImporter.Pump();
             // 启动恢复：MusicService 捕获后，把上次导入的歌单重新注入游戏播放列表（不自动播放）
             TryRestoreImported();
@@ -260,7 +327,11 @@ namespace ChillNetease.Plugin
         /// <summary>OnGUI 渲染（组件调用）。</summary>
         public static void Render()
         {
-            if (!_windowOpen) return;
+            if (!_windowOpen)
+            {
+                WarmupGlyphs(); // 面板关着的时候把用到的中文字形提前烘焙掉
+                return;
+            }
             EnsureStyles();
             HandleScrollWheel(); // IMGUI 滚轮：鼠标悬停在面板列表区时滚动列表
             GUI.Box(WindowRect, "", (GUIStyle)GUI.skin.box);
@@ -273,6 +344,57 @@ namespace ChillNetease.Plugin
                 case View.Search: DrawSearch(); break;
             }
             DrawToast();
+        }
+
+        /// <summary>面板打开后逐帧放宽绘制行数（每帧 +4 行，约 6 帧画满）。</summary>
+        private static void AdvanceWarmup()
+        {
+            if (!_warmupActive) return;
+            _warmupRows += 4;
+            if (_warmupRows >= 40)
+            {
+                _warmupActive = false;
+                _warmupRows = 0;
+            }
+        }
+
+        /// <summary>
+        /// 面板关闭时把面板的静态文案按**真实字号**画到屏幕外的坐标上，让 IMGUI 提前烘焙这些中文字形。
+        /// 按 F6 的顿卡主要来自"字形按需烘焙"（Unity 要按字号生成字形并并进字体图集），
+        /// 提前做掉之后，打开面板那一帧就没有额外烘焙开销。
+        /// 分 3 帧完成，且游戏启动 8 秒后才开始，避开加载期抢资源；画在屏幕外，玩家看不到。
+        /// </summary>
+        private static void WarmupGlyphs()
+        {
+            if (_glyphWarmupStage >= 3) return;
+            if (_glyphWarmupStartAt < 0f)
+            {
+                _glyphWarmupStartAt = Time.realtimeSinceStartup;
+                return;
+            }
+            if (Time.realtimeSinceStartup - _glyphWarmupStartAt < 8f) return;
+
+            EnsureStyles();
+            string text = _glyphWarmupStage switch
+            {
+                0 => "网易云音乐 已登录 未登录 隐藏 登出 搜索 导入 返回",
+                1 => "我的 收藏 漫游FM 私人推荐 歌曲列表 扫码登录 正在获取二维码",
+                _ => "加载中 获取播放地址 输入后搜索 选歌 播放 切换分组 导入的歌单可保留 首歌",
+            };
+            GUI.Label(new Rect(-6000f, -6000f, 2000f, 300f), text, _rowStyle);
+            GUI.Label(new Rect(-6000f, -5700f, 2000f, 300f), text, _smallStyle);
+            _glyphWarmupStage++;
+        }
+
+        /// <summary>
+        /// 本帧实际绘制的行数：面板刚打开时从 3 行逐帧增加到满。
+        /// 注意逻辑行数（滚轮/点击判定）仍走 ListVisibleLines，两者刻意分开——
+        /// 否则预热期间的点击会因为"少画了几行"而错位。
+        /// </summary>
+        private static int RenderLines()
+        {
+            int logical = ListVisibleLines();
+            return _warmupActive ? Mathf.Min(logical, _warmupRows) : logical;
         }
 
         // ---------------- 输入 ----------------
@@ -602,7 +724,14 @@ namespace ChillNetease.Plugin
 
         /// <summary>
         /// 漫游FM：拉取网易云私人 FM 推荐注入游戏原生播放列表并播放（走游戏原生播放器）。
-        /// 切歌由 PlaylistLink 接管（列表内循环）；FM 会话用 FmPlaylistId 标记。
+        ///
+        /// 一次性只出 3 首的原因：私人 FM 接口（weapi/v1/radio/get）**单次固定回 3 首，而且不接受数量参数**。
+        /// 所以改成连调累积到 FmBatchSize（go-musicfox 自己的"漫游FM"也是这么干的：
+        /// 进菜单调一次，滚到底部再调一次然后 append）。
+        ///
+        /// 播到列表末尾的续播交给 PlaylistLink（注入时把取歌回调传进去）：
+        /// 剩 FmPrefetchAhead 首时后台预取，播到真末尾还没就绪就同步兜底取一次，
+        /// 这样"下一首"和一首放完的自动切歌都能无缝往后接，而不是循环回开头。
         /// </summary>
         private static void StartFM()
         {
@@ -614,33 +743,73 @@ namespace ChillNetease.Plugin
             if (_fmLoading) return;
             _fmLoading = true;
             ShowToast("漫游FM 加载中…");
-            Task.Run(() =>
+
+            Task.Run(() => FetchFmSongs(FmBatchSize, null)).ContinueWith(t =>
             {
-                try { return Plugin.Bridge.GetPersonalFM(); }
-                catch { return null; }
-            }).ContinueWith(t =>
-            {
-                _fmLoading = false;
                 var songs = t.Result;
-                if (songs == null || songs.Count == 0)
+                var err = Plugin.Bridge?.LastError(); // 在后台线程先把错误信息取出来
+                // 注入要碰 Unity / 游戏对象（含 ShowToast 里的 Time.unscaledTime）→ 回主线程做
+                RunOnMain(() =>
                 {
-                    ShowToast("漫游FM 获取失败（" + (Plugin.Bridge?.LastError() ?? "未知错误") + "）");
-                    return;
-                }
-                _currentPlaylistId = FmPlaylistId;
-                PlaylistLink.InjectedPlaylistId = FmPlaylistId;
-                PlaylistLink.InjectPlaylist(songs, 0);
-                ShowToast($"漫游FM 已启动（{songs.Count} 首推荐）");
+                    _fmLoading = false;
+                    if (songs == null || songs.Count == 0)
+                    {
+                        ShowToast("漫游FM 获取失败（" + (err ?? "未知错误") + "）");
+                        return;
+                    }
+                    _currentPlaylistId = FmPlaylistId;
+                    PlaylistLink.InjectedPlaylistId = FmPlaylistId;
+                    // 第三个参数 = 续取回调 → PlaylistLink 据此认定这是 FM 会话，播到末尾会往后接
+                    PlaylistLink.InjectPlaylist(songs, 0, known => FetchFmSongs(FmBatchSize, known));
+                    ShowToast($"漫游FM 已启动（{songs.Count} 首推荐，播完自动续）");
+                });
             });
+        }
+
+        /// <summary>
+        /// 取一批私人 FM 推荐。
+        /// 接口单次只回约 3 首且没有数量参数，因此靠连调累积到 target；
+        /// exclude 是"已持有的歌曲 id"（续取时传入），用来跳过服务端的重复推荐；
+        /// 某一轮没带回任何新歌就提前收工，不再空转。
+        /// </summary>
+        internal static List<SongInfo> FetchFmSongs(int target, HashSet<long> exclude)
+        {
+            var result = new List<SongInfo>();
+            var seen = exclude != null ? new HashSet<long>(exclude) : new HashSet<long>();
+            int maxCalls = Math.Max(1, (target + 2) / 3 + 2); // 按"单次 3 首"估个调用上限，留点余量
+
+            for (int i = 0; i < maxCalls && result.Count < target; i++)
+            {
+                List<SongInfo> batch;
+                try { batch = Plugin.Bridge.GetPersonalFM(); }
+                catch (Exception ex)
+                {
+                    Plugin.LogWarn("[Netease] 漫游FM 取歌异常: " + ex.Message);
+                    break;
+                }
+                if (batch == null || batch.Count == 0) break;
+
+                int fresh = 0;
+                foreach (var s in batch)
+                {
+                    if (s != null && seen.Add(s.Id)) { result.Add(s); fresh++; }
+                }
+                if (fresh == 0) break; // 服务端不再给新歌 → 没必要继续调
+            }
+            return result;
         }
 
         private static void PlaySelectedSong()
         {
             if (_selected < 0 || _selected >= _songs.Count) return;
 
-            if (PlaylistLink.InjectedPlaylistId != _currentPlaylistId)
+            // 需要重新注入的两种情况：
+            // 1) 换了歌单（id 不同）
+            // 2) 用户在游戏里切到"原创/全部"等分类——游戏会按分类重建播放列表，
+            //    网易云歌就不在 CurrentPlayList 里了，此时直接按索引播放会播到游戏自带音乐上
+            if (PlaylistLink.InjectedPlaylistId != _currentPlaylistId || !PlaylistLink.IsPlaylistActive())
             {
-                // 首次播放该歌单：把整个歌单注入游戏原生播放列表
+                // 把整个歌单注入游戏原生播放列表
                 // （游戏选歌列表 UI 自动显示网易云歌，切歌键指向它；播放走按需加载）
                 PlaylistLink.InjectPlaylist(new List<SongInfo>(_songs), _selected);
                 PlaylistLink.InjectedPlaylistId = _currentPlaylistId;
@@ -1240,7 +1409,7 @@ namespace ChillNetease.Plugin
         private static void DrawPlaylists()
         {
             float top = WindowRect.y + HeaderH;
-            int visible = VisibleLines();
+            int visible = RenderLines();
             if (_group == PlaylistGroup.Imported)
             {
                 // 导入分组：本地保存的链接导入歌单（快照引用，遍历无需加锁）
@@ -1330,7 +1499,7 @@ namespace ChillNetease.Plugin
                 GUI.Label(new Rect(WindowRect.x + 12, top, 400, 20), _searchError, _smallStyle);
                 return;
             }
-            int visible = ListVisibleLines();
+            int visible = RenderLines();
             for (int i = 0; i < visible; i++)
             {
                 int idx = _scrollOffset + i;
@@ -1358,7 +1527,7 @@ namespace ChillNetease.Plugin
             lock (_songs)
             {
                 float top = WindowRect.y + HeaderH;
-                int visible = VisibleLines();
+                int visible = RenderLines();
                 for (int i = 0; i < visible; i++)
                 {
                     int idx = _scrollOffset + i;

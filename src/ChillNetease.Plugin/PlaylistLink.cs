@@ -40,6 +40,29 @@ namespace ChillNetease.Plugin
         public static long InjectedPlaylistId = -1;
 
         /// <summary>
+        /// 网易云歌曲专用的游戏音乐分类（AudioTag 是位标志枚举）。
+        ///
+        /// 游戏原生只用了低 5 位：Original=1 / Special=2 / Other=4 / Favorite=8 / Local=16，
+        /// All=31 是这 5 位的并集；第 6 位（32）是空闲的，拿来做"网易云"分类。
+        ///
+        /// 为什么必须这么做（IL 反编译 MusicService 结论）：
+        /// MusicService.Setup 订阅了 SaveDataManager.MusicSetting.CurrentAudioTag，
+        /// 分类一变就执行 Clear CurrentPlayList + 从 _allMusicList 里按
+        /// `x.Tag.HasFlagFast(当前分类)` 重建播放列表。
+        /// 之前注入是直接 Clear+AddRange 强塞播放列表，一旦游戏侧触发重建
+        /// （用户切分类 / 随机开关），网易云歌就会全部消失，而游戏自带音乐也一直被我们清掉。
+        /// 现在把分类切到 32 之后：网易云歌走游戏自己的筛选流程，
+        /// 游戏自带音乐始终留在曲目库里，切回"原创/全部"等分类就能看到。
+        ///
+        /// 安全性核对（MusicTagListUI.SetTitle / ButtonsSetCheck 的 IL）：
+        /// 它们遍历的是 FastEnum.GetValues&lt;AudioTag&gt;()，即**枚举里声明过的成员**
+        /// （All/Original/Special/Other/Local/Favorite，不含 32），
+        /// 因此不会拿 32 去查 AudioTagLocalizationMap，不会 KeyNotFoundException。
+        /// 表现：切到网易云分类后游戏标签栏无按钮高亮、下拉标题显示"选择标签"，属预期行为。
+        /// </summary>
+        public static readonly AudioTag NeteaseTag = (AudioTag)32;
+
+        /// <summary>
         /// 最近一次播放的列表索引（插件自己追踪，不依赖游戏 PlayingMusic 匹配——
         /// 游戏内部对象/UUID 可能与我们注入的对象对不上，导致切歌位置计算错误）。
         /// </summary>
@@ -56,6 +79,30 @@ namespace ChillNetease.Plugin
 
         /// <summary>已注入窗口内的曲目数（对外只读）。</summary>
         public static int InjectedCount => _injectedCount;
+
+        // ---------------- 漫游 FM 会话（列表末尾自动续取） ----------------
+
+        /// <summary>
+        /// FM 会话的回调：播放到列表末尾时用它"续取下一批"（null = 当前不是 FM 会话）。
+        /// 入参是当前已持有歌曲 id 的快照——私人 FM 会重复推荐，取歌方据此跳过重复项。
+        /// 回调在**后台线程**执行（内部要发 HTTP），返回结果由 PumpFm 在主线程合并。
+        /// </summary>
+        public static Func<HashSet<long>, List<SongInfo>> FmMoreProvider;
+
+        /// <summary>是否处于 FM 会话（决定列表末尾行为：续取下一批 vs 循环回开头）。</summary>
+        public static bool IsFmSession => FmMoreProvider != null;
+
+        /// <summary>剩这么多首时就开始后台预取下一批，避免播到末尾才现取（那会干等 1~2 秒）。</summary>
+        private const int FmPrefetchAhead = 3;
+
+        /// <summary>随机模式下的 FM 累积上限（随机播放没有"末尾"信号，只能按容量封顶）。</summary>
+        private const int FmShuffleCap = 30;
+
+        /// <summary>后台已取回、待主线程合并的 FM 歌曲。</summary>
+        private static List<SongInfo> _fmIncoming;
+
+        /// <summary>是否已有一次 FM 预取在飞（防止重复请求）。</summary>
+        private static volatile bool _fmFetching;
 
         /// <summary>记录最近播放索引（在 PlayMusicInPlaylist 补丁里调用）。</summary>
         public static void NotePlayed(int index) => LastPlayedIndex = index;
@@ -93,7 +140,7 @@ namespace ChillNetease.Plugin
             {
                 var s = _fullSongs[i];
                 var audio = GameAudioInfo.CreateNormal(
-                    null, AudioTag.Other,
+                    null, NeteaseTag,
                     s.Name, s.ArtistName,
                     "netease_" + s.Id, true, null, null);
                 UuidSongCache["netease_" + s.Id] = s;
@@ -101,6 +148,113 @@ namespace ChillNetease.Plugin
                 items.Add(audio);
             }
             return items;
+        }
+
+        // ---------------- 漫游 FM：末尾自动续取 ----------------
+
+        /// <summary>当前已持有歌曲 id 的快照（**主线程**调用；供 FM 续取时跳过重复推荐）。</summary>
+        public static HashSet<long> CurrentSongIds()
+        {
+            var set = new HashSet<long>(_fullSongs.Count);
+            for (int i = 0; i < _fullSongs.Count; i++) set.Add(_fullSongs[i].Id);
+            return set;
+        }
+
+        /// <summary>
+        /// 每帧（主线程）消费后台取回的 FM 歌曲。
+        /// 写 _fullSongs / CurrentPlayList 只能在主线程做——游戏每帧都在遍历播放列表刷 UI，
+        /// 后台线程直接改会有可见的竞态。
+        /// </summary>
+        public static void PumpFm()
+        {
+            var incoming = System.Threading.Interlocked.Exchange(ref _fmIncoming, null);
+            if (incoming == null) return;
+            MergeFmSongs(incoming);
+        }
+
+        /// <summary>后台预取下一批 FM 歌曲（已有一次在飞则跳过）。必须在主线程调用。</summary>
+        private static void KickFmPrefetch()
+        {
+            var provider = FmMoreProvider;
+            if (provider == null || _fmFetching) return;
+            _fmFetching = true;
+
+            var known = CurrentSongIds(); // 主线程取快照：后台线程绝不去碰 _fullSongs
+            System.Threading.Tasks.Task.Run(() =>
+            {
+                try
+                {
+                    var more = provider(known);
+                    if (more != null && more.Count > 0)
+                    {
+                        System.Threading.Interlocked.Exchange(ref _fmIncoming, more);
+                    }
+                }
+                catch (Exception ex)
+                {
+                    Plugin.LogWarn("[Netease] 漫游FM 预取失败: " + ex.Message);
+                }
+                finally
+                {
+                    _fmFetching = false;
+                }
+            });
+        }
+
+        /// <summary>
+        /// 预取没赶上时同步兜底再取一批（会短暂停顿，但保证 FM 不断档）。
+        /// desired = 想要的曲目索引。
+        /// </summary>
+        private static void EnsureFmMoreBlocking(int desired)
+        {
+            PumpFm(); // 预取结果可能刚好落地
+            if (desired < _fullSongs.Count) return;
+
+            var provider = FmMoreProvider;
+            if (provider == null) return;
+            try
+            {
+                Plugin.LogInfo("[Netease] 漫游FM 预取未就绪，同步续取下一批…");
+                var more = provider(CurrentSongIds());
+                if (more != null && more.Count > 0) MergeFmSongs(more);
+            }
+            catch (Exception ex)
+            {
+                Plugin.LogWarn("[Netease] 漫游FM 同步续取失败: " + ex.Message);
+            }
+        }
+
+        /// <summary>把新取到的 FM 歌曲并入当前列表（去重 → 追加 → 推进游戏播放列表）。</summary>
+        private static void MergeFmSongs(List<SongInfo> more)
+        {
+            try
+            {
+                var known = CurrentSongIds();
+                int added = 0;
+                for (int i = 0; i < more.Count; i++)
+                {
+                    var s = more[i];
+                    if (s == null || !known.Add(s.Id)) continue; // 服务端重复推荐 → 跳过
+                    _fullSongs.Add(s);
+                    added++;
+                }
+
+                if (added == 0)
+                {
+                    // 服务端这轮给的全是已有的歌（FM 推荐重复）→ 不追加，
+                    // 后续切歌会循环回列表开头，属于预期行为
+                    Plugin.LogInfo("[Netease] 漫游FM 续取：本轮无新歌，不追加");
+                    return;
+                }
+
+                // 把新增的这一段推进游戏播放列表（TryExtendWindow 按"列表里已有的网易云歌数"接着往后扩）
+                TryExtendWindow(_fullSongs.Count);
+                Plugin.LogInfo($"[Netease] 漫游FM 续播：追加 {added} 首（累计 {_fullSongs.Count} 首）");
+            }
+            catch (Exception ex)
+            {
+                Plugin.LogWarn("[Netease] 漫游FM 续播合并失败: " + ex.Message);
+            }
         }
 
         /// <summary>
@@ -126,6 +280,10 @@ namespace ChillNetease.Plugin
                 int target;
                 if (shuffle && _fullSongs.Count > 0)
                 {
+                    // FM 会话 + 随机模式：随机播放永远"到不了末尾"，所以改成按容量温和增长，
+                    // 封顶 FmShuffleCap —— 否则长时间挂着会无限累积歌曲。
+                    if (FmMoreProvider != null && _fullSongs.Count < FmShuffleCap) KickFmPrefetch();
+
                     // 随机模式直接在全量歌单中随机（不只是已注入的窗口），选中未注入的歌先扩窗
                     var rng = new Random();
                     var playing = service.PlayingMusic;
@@ -177,6 +335,28 @@ namespace ChillNetease.Plugin
                     else
                     {
                         int desired = cur + direction;
+
+                        // FM 会话：走到列表末尾就向服务端续下一批，而不是循环回开头。
+                        // 手动"下一首"和一首放完的自动切歌都汇到这里
+                        //（PlayNextMusic / SkipCurrentMusic 两个补丁都调 TryAdjacent），所以挂一处即可全覆盖。
+                        //
+                        // 两种情况互斥，避免同一批歌既预取又同步取（网易云会限流）：
+                        //   接近末尾 → 后台预取（等播到时通常已就绪，无停顿）
+                        //   已在末尾 → 预取来不及了，直接同步续取
+                        if (direction > 0 && FmMoreProvider != null)
+                        {
+                            if (desired >= _fullSongs.Count)
+                            {
+                                EnsureFmMoreBlocking(desired);
+                                list = service.CurrentPlayList; // 续播扩充了列表，重新取引用与计数
+                                windowCount = CountNetease(list);
+                            }
+                            else if (desired + FmPrefetchAhead >= _fullSongs.Count)
+                            {
+                                KickFmPrefetch();
+                            }
+                        }
+
                         if (desired >= windowCount && windowCount < _fullSongs.Count)
                         {
                             // 顺序播放接近窗口末尾 → 自动扩窗（一首首续上完整歌单）
@@ -223,8 +403,11 @@ namespace ChillNetease.Plugin
         /// <summary>
         /// 把歌单注入游戏原生播放列表并播放指定歌（由 F6 面板调用）。
         /// playIndex &lt; 0 = 只注入不播放（启动时恢复上次歌单用）。
+        /// fmMoreProvider 非空 = 本次是"漫游FM"会话：播放到列表末尾时用它续取下一批（见 FmMoreProvider）。
+        /// 普通歌单不传 → 会话标记被清掉，末尾恢复成循环回开头。
         /// </summary>
-        public static void InjectPlaylist(List<SongInfo> songs, int playIndex)
+        public static void InjectPlaylist(List<SongInfo> songs, int playIndex,
+            Func<HashSet<long>, List<SongInfo>> fmMoreProvider = null)
         {
             var service = MusicServicePatches.CurrentInstance;
             if (service == null)
@@ -235,6 +418,9 @@ namespace ChillNetease.Plugin
 
             try
             {
+                // 会话类型在注入时定下来：传了回调 = FM 会话，没传 = 普通歌单
+                FmMoreProvider = fmMoreProvider;
+
                 _fullSongs = songs != null ? new List<SongInfo>(songs) : new List<SongInfo>();
                 UuidSongCache.Clear();
                 UuidAudioMap.Clear();
@@ -251,25 +437,21 @@ namespace ChillNetease.Plugin
                 var items = BuildItems(0, window);
                 _injectedCount = window;
 
-                // 单次 AddRange 填充（游戏原生标签筛选重建也是这个路径），
-                // 避免 Clear+逐首 Add 对大歌单产生数千次集合变更事件
+                // 1. 登记进游戏的曲目库（_allMusicList）与随机列表：
+                //    这样游戏切换分类重建播放列表时找得到网易云歌；
+                //    同时游戏自带音乐不再被我们清掉——它们本来就在曲目库里。
+                PublishToLibrary(service, items);
+
+                // 2. 切到「网易云」分类：游戏自己的标签订阅会按 Tag 重建播放列表
+                EnsureNeteaseTag();
+
+                // 3. 手动重建一次播放列表兜底（分类原本就在 32 时订阅不触发，这步保证幂等生效）。
+                //    单次 AddRange —— 游戏原生分类筛选重建走的也是这个路径，
+                //    避免 Clear+逐首 Add 对大歌单产生数千次集合变更事件
                 service.CurrentPlayList.Clear();
                 if (items.Count > 0)
                 {
                     service.CurrentPlayList.AddRange(items);
-                }
-
-                // 同步随机播放列表（shuffle 模式下切歌从它取）
-                try
-                {
-                    var shuffleList = Traverse.Create(service)
-                        .Field("shuffleList").GetValue<List<GameAudioInfo>>();
-                    shuffleList?.Clear();
-                    shuffleList?.AddRange(items);
-                }
-                catch (Exception ex)
-                {
-                    Plugin.LogWarn("[Netease] shuffleList 同步失败（可忽略）: " + ex.Message);
                 }
 
                 // 触发游戏 UI 刷新事件（导入完成通知）
@@ -299,6 +481,86 @@ namespace ChillNetease.Plugin
         }
 
         /// <summary>
+        /// 当前游戏的播放列表里是否还有网易云曲目。
+        /// 用户在游戏里切到"原创/全部"等分类后，游戏会按分类重建播放列表，网易云歌就不在里面了——
+        /// 这时按索引直接播放会播到游戏自带音乐上，必须先重新注入。
+        /// </summary>
+        public static bool IsPlaylistActive()
+        {
+            var service = MusicServicePatches.CurrentInstance;
+            var list = service?.CurrentPlayList;
+            if (list == null || list.Count == 0) return false;
+            for (int i = 0; i < list.Count; i++)
+            {
+                if (IsNetease(list[i])) return true;
+            }
+            return false;
+        }
+
+        /// <summary>
+        /// 把网易云曲目登记进游戏的曲目库（_allMusicList）与随机列表 shuffleList。
+        /// 先摘掉上一批网易云曲目（反复切歌单不会越积越多），再加入本批。
+        /// 游戏自带音乐不受影响——它们本来就在曲目库里。这正是"歌单注入后游戏自带音乐不见了"的修复：
+        /// 我们不再清空游戏的东西，只把自己的歌放进库里 + 切到专属分类。
+        /// </summary>
+        private static void PublishToLibrary(MusicService service, List<GameAudioInfo> items)
+        {
+            try
+            {
+                var allList = Traverse.Create(service)
+                    .Field("_allMusicList").GetValue<List<GameAudioInfo>>();
+                if (allList != null)
+                {
+                    allList.RemoveAll(IsNetease);
+                    allList.AddRange(items);
+                }
+
+                var shuffleList = Traverse.Create(service)
+                    .Field("shuffleList").GetValue<List<GameAudioInfo>>();
+                if (shuffleList != null)
+                {
+                    shuffleList.RemoveAll(IsNetease);
+                    shuffleList.AddRange(items);
+                    if (service.IsShuffle) ShuffleList(shuffleList);
+                }
+            }
+            catch (Exception ex)
+            {
+                Plugin.LogWarn("[Netease] 登记曲目库失败（可忽略）: " + ex.Message);
+            }
+        }
+
+        /// <summary>
+        /// 把游戏当前的音乐分类切到「网易云」（Tag=32）；本来就在该分类时不做任何事。
+        /// 分类是 SaveDataManager.MusicSetting.CurrentAudioTag（R3 ReactiveProperty），
+        /// 赋值会触发 MusicService 的标签订阅 → 自动按 Tag 重建播放列表。
+        /// </summary>
+        public static bool EnsureNeteaseTag()
+        {
+            try
+            {
+                var save = Traverse.Create(typeof(SaveDataManager))
+                    .Property("Instance").GetValue<SaveDataManager>();
+                var setting = save?.MusicSetting;
+                if (setting == null) return false;
+
+                var prop = Traverse.Create(setting)
+                    .Field("CurrentAudioTag").GetValue<ReactiveProperty<AudioTag>>();
+                if (prop == null) return false;
+                if (prop.CurrentValue == NeteaseTag) return true;
+
+                prop.Value = NeteaseTag;
+                Plugin.LogInfo("[Netease] 已切到「网易云」分类（游戏自带音乐仍在 原创/全部 等分类中）");
+                return true;
+            }
+            catch (Exception ex)
+            {
+                Plugin.LogWarn("[Netease] 切换音乐分类失败: " + ex.Message);
+                return false;
+            }
+        }
+
+        /// <summary>
         /// 扩窗：把 _fullSongs 里的后续曲目追加进游戏播放列表（单次 AddRange）。
         /// 播放/切歌接近窗口末尾时调用；追加数 = max(需要量, ExtendChunk)。
         /// </summary>
@@ -311,6 +573,7 @@ namespace ChillNetease.Plugin
             try
             {
                 int from = CountNetease(service.CurrentPlayList);
+                if (from == 0) return false; // 列表里没有网易云歌（已被别的分类重建）→ 扩窗无意义
                 if (from >= _fullSongs.Count)
                 {
                     _injectedCount = from;
@@ -323,13 +586,14 @@ namespace ChillNetease.Plugin
                 var items = BuildItems(from, to);
                 _injectedCount = to;
                 service.CurrentPlayList.AddRange(items);
-                try
-                {
-                    var shuffleList = Traverse.Create(service)
-                        .Field("shuffleList").GetValue<List<GameAudioInfo>>();
-                    shuffleList?.AddRange(items);
-                }
-                catch { }
+                // 扩充出来的这一段同样登记进曲目库与随机列表：
+                // 否则游戏切换分类重建播放列表时，窗口外扩出来的部分会丢
+                var allList = Traverse.Create(service)
+                    .Field("_allMusicList").GetValue<List<GameAudioInfo>>();
+                allList?.AddRange(items);
+                var shuffleList = Traverse.Create(service)
+                    .Field("shuffleList").GetValue<List<GameAudioInfo>>();
+                shuffleList?.AddRange(items);
 
                 Plugin.LogInfo($"[Netease] 播放列表扩窗: {to}/{_fullSongs.Count} 首");
                 return true;

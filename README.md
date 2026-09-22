@@ -10,6 +10,10 @@
 - **二维码扫码登录**（登录态持久化，下次启动免登录）
 - **联网流式播放**：UnityWebRequest 流式加载 → 游戏原生播放器，绕过游戏 100 首导入上限
 - **歌单整体注入**游戏原生播放列表，游戏切歌键（上一首/下一首）正常切换，随机模式随机跳
+- **漫游FM**：歌单页置顶的「漫游FM」= 网易云私人 FM 推荐。一次取 **10 首**，播到末尾会**自动接着续下一批**，不用再手动点一次
+- **游戏自带音乐不再消失**：网易云歌曲走独立分类，游戏原生音乐仍在「原创 / 全部」等分类里，随时切回去听
+- **面板不干扰游戏**：被面板盖住的地方点击、悬停都不会触发女主互动，也不会误点底下的游戏界面
+- **面板秒开**：按 F6 不再先卡顿几秒才出现
 - **链接导入歌单本地保留**：导入的歌单存到本机（`BepInEx/config/ChillNetease.playlists.json`），重启自动恢复注入，面板里可单独删除（行尾 `✕` 或 Delete 键）
 - **大歌单保护**：注入游戏播放列表的曲目数有上限（默认 1000，`BepInEx/config` 可调），播放/切歌接近窗口末尾自动续上后续歌曲，随机模式在全量歌单中随机——数千首歌的歌单也不再掉帧
 - **游戏内搜索**（支持 Ctrl+V 粘贴中文歌名）
@@ -91,11 +95,11 @@
 加载完全正常时，日志里会有这几行（版本号可能不同）：
 
 ```
-[Info   :   BepInEx] Loading [Chill Netease 0.3.0]
-[Info   :Chill Netease] Chill Netease 0.3.0 loaded
+[Info   :   BepInEx] Loading [Chill Netease 0.3.1]
+[Info   :Chill Netease] Chill Netease 0.3.1 loaded
 [Info   :Chill Netease] [Netease] Bridge init: True
 [Info   :Chill Netease] [ChillNetease] 已挂钩 RoomGameManager.Update（每帧驱动）
-[Info   :Chill Netease] [ChillNetease] Harmony 补丁已应用，共挂钩 16 个方法
+[Info   :Chill Netease] [ChillNetease] Harmony 补丁已应用，共挂钩 18 个方法
 ```
 
 按 F6 之后还应该出现 `[Info :Chill Netease] [Netease] 面板 打开`。按这几行的**有无**，能直接定位到环节：
