@@ -22,6 +22,9 @@ namespace NeteaseProbe
         private static extern int NeteaseIsLoggedIn();
 
         [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+        private static extern int NeteaseRefreshLogin();
+
+        [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
         private static extern IntPtr NeteaseGetUserInfo();
 
         [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
@@ -75,6 +78,7 @@ namespace NeteaseProbe
                 }
                 return args[1] switch
                 {
+                    "refresh" => ProbeRefresh(),
                     "songs" => ProbePlaylistSongs(long.Parse(args[2])),
                     "url" => ProbeSongUrl(long.Parse(args[2]), args.Length > 3 ? args[3] : "exhigh"),
                     "like" => ProbeLikeList(),
@@ -165,6 +169,16 @@ namespace NeteaseProbe
             Console.WriteLine("❌ 超时未扫码");
             NeteaseQRCancelLogin();
             return false;
+        }
+
+        private static int ProbeRefresh()
+        {
+            Console.WriteLine("=== 刷新登录状态 NeteaseRefreshLogin() ===");
+            var rc = NeteaseRefreshLogin();
+            Console.WriteLine($"RefreshLogin result: {rc} (err: {GetLastError()})");
+            var info = PtrToString(NeteaseGetUserInfo());
+            Console.WriteLine($"用户信息: {info}");
+            return rc == 1 ? 0 : 1;
         }
 
         private static int ProbePlaylistSongs(long playlistId)

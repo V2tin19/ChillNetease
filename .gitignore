@@ -18,3 +18,9 @@ CHILL_GAME_PLUGIN_GUIDE.md
 
 # WorkBuddy 项目数据（memory 等）
 .workbuddy/
+
+# Go build workspace
+tools/gmfx/
+tools/**/*.dll
+
+

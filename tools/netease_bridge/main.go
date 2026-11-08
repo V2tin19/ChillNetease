@@ -5,19 +5,27 @@ package main
 */
 import "C"
 import (
+	"bytes"
+	"crypto/aes"
+	"crypto/md5"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
 	"log"
 	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 	"unsafe"
 
 	"github.com/buger/jsonparser"
+	unmCommon "github.com/cnsilvan/UnblockNeteaseMusic/common"
+	unmProvider "github.com/cnsilvan/UnblockNeteaseMusic/provider"
 	"github.com/go-musicfox/go-musicfox/internal/storage"
 	"github.com/go-musicfox/go-musicfox/internal/structs"
 	"github.com/go-musicfox/go-musicfox/internal/netease"
@@ -33,7 +41,242 @@ var (
 	lastError      string
 	dataDir        string
 	currentVipType int
+	unmOnce        sync.Once
+	eapiKey        = []byte("e82ckenh8dichen8")
 )
+
+func initUNM() {
+	unmOnce.Do(func() {
+		unmCommon.Source = []string{"kuwo", "kugou", "migu"}
+		unmProvider.Init()
+		log.Printf("[UNM] Initialized UnblockNeteaseMusic sources: %v", unmCommon.Source)
+	})
+}
+
+func pkcs7Pad(data []byte, blockSize int) []byte {
+	padding := blockSize - (len(data) % blockSize)
+	padText := bytes.Repeat([]byte{byte(padding)}, padding)
+	return append(data, padText...)
+}
+
+func aesEcbEncrypt(src, key []byte) ([]byte, error) {
+	block, err := aes.NewCipher(key)
+	if err != nil {
+		return nil, err
+	}
+	padded := pkcs7Pad(src, block.BlockSize())
+	dst := make([]byte, len(padded))
+	for bs, be := 0, block.BlockSize(); bs < len(padded); bs, be = bs+block.BlockSize(), be+block.BlockSize() {
+		block.Encrypt(dst[bs:be], padded[bs:be])
+	}
+	return dst, nil
+}
+
+func eapiEncrypt(urlPath string, data []byte) (string, error) {
+	message := fmt.Sprintf("nobody%suse%smd5forencrypt", urlPath, string(data))
+	h := md5.New()
+	h.Write([]byte(message))
+	digest := hex.EncodeToString(h.Sum(nil))
+	dd := fmt.Sprintf("%s-36cd479b6b5-%s-36cd479b6b5-%s", urlPath, string(data), digest)
+	enc, err := aesEcbEncrypt([]byte(dd), eapiKey)
+	if err != nil {
+		return "", err
+	}
+	return strings.ToUpper(hex.EncodeToString(enc)), nil
+}
+
+type eapiSongUrlData struct {
+	ID            int64       `json:"id"`
+	URL           string      `json:"url"`
+	Br            int         `json:"br"`
+	Size          int64       `json:"size"`
+	Md5           string      `json:"md5"`
+	Code          int         `json:"code"`
+	Type          string      `json:"type"`
+	FreeTrialInfo interface{} `json:"freeTrialInfo"`
+}
+
+type eapiSongUrlResponse struct {
+	Code int               `json:"code"`
+	Data []eapiSongUrlData `json:"data"`
+}
+
+func fetchSongUrlEapi(songId int64, qualityStr string) (string, int64, string, bool, error) {
+	var musicU string
+	jar := util.GetGlobalCookieJar()
+	if jar != nil {
+		u, _ := url.Parse("https://music.163.com")
+		for _, c := range jar.Cookies(u) {
+			if c.Name == "MUSIC_U" {
+				musicU = c.Value
+				break
+			}
+		}
+	}
+
+	header := map[string]interface{}{
+		"osver":       "17.4.1",
+		"deviceId":    "01AAE22D254FE99BA129CA90ADABB143CC879EC8E3310CAACABC",
+		"appver":      "9.0.65",
+		"versioncode": "140",
+		"mobilename":  "",
+		"buildver":    "1710000000",
+		"resolution":  "1920x1080",
+		"__csrf":      "",
+		"os":          "ios",
+		"channel":     "",
+		"requestId":   "1710000000000123",
+	}
+	if musicU != "" {
+		header["MUSIC_U"] = musicU
+	}
+
+	reqData := map[string]interface{}{
+		"ids":        fmt.Sprintf("[%d]", songId),
+		"level":      qualityStr,
+		"encodeType": "mp3",
+		"header":     header,
+	}
+
+	jsonData, err := json.Marshal(reqData)
+	if err != nil {
+		return "", 0, "", false, err
+	}
+
+	params, err := eapiEncrypt("/api/song/enhance/player/url/v1", jsonData)
+	if err != nil {
+		return "", 0, "", false, err
+	}
+
+	form := url.Values{}
+	form.Set("params", params)
+
+	req, err := http.NewRequest("POST", "https://interface.music.163.com/eapi/song/enhance/player/url/v1", strings.NewReader(form.Encode()))
+	if err != nil {
+		return "", 0, "", false, err
+	}
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.Header.Set("User-Agent", "Mozilla/5.0 (iPhone; CPU iPhone OS 17_4_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.4.1 Mobile/15E148 Safari/604.1")
+	req.Header.Set("Referer", "https://music.163.com")
+
+	if musicU != "" {
+		req.AddCookie(&http.Cookie{Name: "MUSIC_U", Value: musicU})
+	}
+	req.AddCookie(&http.Cookie{Name: "os", Value: "ios"})
+	req.AddCookie(&http.Cookie{Name: "appver", Value: "9.0.65"})
+	req.AddCookie(&http.Cookie{Name: "osver", Value: "17.4.1"})
+
+	client := &http.Client{Timeout: 8 * time.Second}
+	resp, err := client.Do(req)
+	if err != nil {
+		return "", 0, "", false, err
+	}
+	defer resp.Body.Close()
+
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return "", 0, "", false, err
+	}
+
+	var parsed eapiSongUrlResponse
+	if err := json.Unmarshal(body, &parsed); err != nil {
+		return "", 0, "", false, err
+	}
+
+	if len(parsed.Data) == 0 {
+		return "", 0, "", false, fmt.Errorf("empty EAPI response data")
+	}
+
+	item := parsed.Data[0]
+	isTrial := item.FreeTrialInfo != nil
+	t := item.Type
+	if t == "" {
+		t = "mp3"
+	}
+
+	return item.URL, item.Size, t, isTrial, nil
+}
+
+func fetchSongUrlUNM(songId int64, qualityStr string) (string, int64, string, error) {
+	initUNM()
+	var quality unmCommon.MusicQuality
+	switch qualityStr {
+	case "lossless", "hires":
+		quality = unmCommon.Lossless
+	case "higher", "exhigh":
+		quality = unmCommon.ExHigh
+	case "standard":
+		quality = unmCommon.Standard
+	default:
+		quality = unmCommon.ExHigh
+	}
+
+	song := unmProvider.Find(unmCommon.SearchMusic{
+		Id:      strconv.FormatInt(songId, 10),
+		Quality: quality,
+	})
+
+	if song.Url == "" {
+		return "", 0, "", fmt.Errorf("UNM found no match for song %d", songId)
+	}
+
+	t := "mp3"
+	if strings.Contains(strings.ToLower(song.Url), ".flac") {
+		t = "flac"
+	}
+
+	return song.Url, song.Size, t, nil
+}
+
+func checkOnlineLogin(jar http.CookieJar) bool {
+	u, _ := url.Parse("https://music.163.com/api/subcount")
+	req, err := http.NewRequest("GET", "https://music.163.com/api/subcount", nil)
+	if err != nil {
+		return true
+	}
+	req.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36")
+	req.Header.Set("Referer", "https://music.163.com")
+
+	if jar != nil {
+		for _, c := range jar.Cookies(u) {
+			req.AddCookie(c)
+		}
+	}
+
+	client := &http.Client{Timeout: 5 * time.Second}
+	resp, err := client.Do(req)
+	if err != nil {
+		log.Printf("[checkOnlineLogin] Network check warning: %v", err)
+		return true
+	}
+	defer resp.Body.Close()
+
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return true
+	}
+
+	var res struct {
+		Code int `json:"code"`
+	}
+	if err := json.Unmarshal(body, &res); err == nil {
+		if res.Code == 301 || res.Code == 400 || res.Code == -462 {
+			log.Printf("[checkOnlineLogin] Session expired or invalid on server (code: %d)", res.Code)
+			return false
+		}
+	}
+	return true
+}
+
+func refreshUserVipType(userId int64) {
+	detailService := service.UserDetailService{Uid: strconv.FormatInt(userId, 10)}
+	if code, resp := detailService.UserDetail(); code == 200 {
+		if vt, err := jsonparser.GetInt(resp, "profile", "vipType"); err == nil {
+			currentVipType = int(vt)
+			log.Printf("[refreshUserVipType] User %d VipType: %d", userId, currentVipType)
+		}
+	}
+}
 
 // SongInfo 导出给 C# 的歌曲信息结构
 type SongInfo struct {
@@ -104,11 +347,22 @@ func NeteaseInit(dataDirC *C.char) C.int {
 	// 修复上游库的假 NMTID cookie，替换为真实随机值
 	fixStrategyCookies(jar)
 
+	// 异步预热 UNM
+	go initUNM()
+
 	// 尝试加载用户信息
 	table := storage.NewTable()
 	if jsonStr, err := table.GetByKVModel(storage.User{}); err == nil {
-		if user, err := structs.NewUserFromLocalJson(jsonStr); err == nil {
+		if user, err := structs.NewUserFromLocalJson(jsonStr); err == nil && user.UserId > 0 {
 			currentUser = &user
+			// 校验在线会话有效性
+			if !checkOnlineLogin(jar) {
+				log.Printf("[NeteaseInit] Local user session expired online; cleared currentUser")
+				currentUser = nil
+				currentVipType = 0
+			} else {
+				refreshUserVipType(user.UserId)
+			}
 		}
 	}
 
@@ -188,6 +442,7 @@ func NeteaseRefreshLogin() C.int {
 		currentVipType = 0
 		log.Printf("[NeteaseRefreshLogin] Could not extract vipType: %s", err.Error())
 	}
+	refreshUserVipType(user.UserId)
 
 	// 保存用户信息
 	table := storage.NewTable()
@@ -256,138 +511,77 @@ func NeteaseGetSongURL(songId C.longlong, quality *C.char) *C.char {
 		qualityStr = "exhigh" // 默认极高音质
 	}
 
-	// 首先尝试新 API (SongUrlV1Service) - 支持高品质
-	urlService := service.SongUrlV1Service{
-		ID:    strconv.FormatInt(int64(songId), 10),
-		Level: service.SongQualityLevel(qualityStr),
-	}
+	sid := int64(songId)
+	log.Printf("[NeteaseGetSongURL] Requesting song %d with quality %s", sid, qualityStr)
 
-	code, resp, err := urlService.SongUrl()
+	// 1. 优先尝试官方客户端 EAPI
+	eapiURL, eapiSize, eapiType, isTrial, err := fetchSongUrlEapi(sid, qualityStr)
 	if err != nil {
-		lastError = "Failed to get song URL: " + err.Error()
-		return nil
+		log.Printf("[NeteaseGetSongURL] EAPI request error for %d: %v", sid, err)
 	}
 
-	// 解析响应并检查是否需要回退
-	var v1Response struct {
-		Data []struct {
-			ID            int64       `json:"id"`
-			URL           string      `json:"url"`
-			Size          int64       `json:"size"`
-			Type          string      `json:"type"`
-			FreeTrialInfo interface{} `json:"freeTrialInfo"`
-		} `json:"data"`
-	}
-
-	needFallback := false
-	isTrial := false
-	var url string
-	var size int64
-	var musicType string
-
-	if code == 200 && err == nil {
-		if err := json.Unmarshal(resp, &v1Response); err == nil {
-			if len(v1Response.Data) > 0 {
-				url = v1Response.Data[0].URL
-				size = v1Response.Data[0].Size
-				musicType = v1Response.Data[0].Type
-				// 检查是否是试听歌曲（需要会员）
-				if v1Response.Data[0].FreeTrialInfo != nil {
-					isTrial = true
-					if url == "" {
-						needFallback = true
-					}
-				} else if url == "" {
-					needFallback = true
-				}
-			} else {
-				needFallback = true
-			}
-		} else {
-			needFallback = true
+	// 若官方获取到完整音频流（非试听且非空），直接返回官方音源
+	if err == nil && eapiURL != "" && !isTrial {
+		log.Printf("[NeteaseGetSongURL] Official EAPI success for %d: %s (%s, %d bytes)", sid, eapiURL[:min(50, len(eapiURL))], eapiType, eapiSize)
+		result := SongURL{
+			ID:      sid,
+			URL:     eapiURL,
+			Size:    eapiSize,
+			Type:    eapiType,
+			IsTrial: false,
 		}
-	} else {
-		needFallback = true
-	}
-
-	// 如果需要回退，使用旧 API (SongUrlService) - 最高 320kbps
-	if needFallback {
-		// 品质到码率的映射
-		brMap := map[string]string{
-			"standard": "128000",
-			"higher":   "320000",
-			"exhigh":   "320000",
-			"lossless": "999000",
-			"hires":    "999000",
-		}
-		br, ok := brMap[qualityStr]
-		if !ok {
-			br = "320000" // 默认 320kbps
-		}
-
-		fallbackService := service.SongUrlService{
-			ID: strconv.FormatInt(int64(songId), 10),
-			Br: br,
-		}
-
-		code, resp = fallbackService.SongUrl()
-		if code != 200 {
-			lastError = "Fallback API returned code: " + strconv.FormatFloat(code, 'f', 0, 64)
+		jsonBytes, err := json.Marshal(result)
+		if err != nil {
+			lastError = "Failed to marshal URL: " + err.Error()
 			return nil
 		}
+		return C.CString(string(jsonBytes))
+	}
 
-		var fallbackResponse struct {
-			Data []struct {
-				ID            int64       `json:"id"`
-				URL           string      `json:"url"`
-				Size          int64       `json:"size"`
-				Type          string      `json:"type"`
-				FreeTrialInfo interface{} `json:"freeTrialInfo"`
-			} `json:"data"`
+	// 2. 官方返回空或仅试听片段（VIP限制或无版权）-> 尝试第三方 UNM (酷我/酷狗/咪咕) 兜底
+	log.Printf("[NeteaseGetSongURL] Official track unavailable or trial (isTrial=%v, urlLen=%d), trying UNM for %d", isTrial, len(eapiURL), sid)
+	unmURL, unmSize, unmType, unmErr := fetchSongUrlUNM(sid, qualityStr)
+	if unmErr == nil && unmURL != "" {
+		log.Printf("[NeteaseGetSongURL] UNM fallback succeeded for %d: %s (%s, %d bytes)", sid, unmURL[:min(50, len(unmURL))], unmType, unmSize)
+		result := SongURL{
+			ID:      sid,
+			URL:     unmURL,
+			Size:    unmSize,
+			Type:    unmType,
+			IsTrial: false,
 		}
-
-		if err := json.Unmarshal(resp, &fallbackResponse); err != nil {
-			lastError = "Failed to parse fallback response: " + err.Error()
+		jsonBytes, err := json.Marshal(result)
+		if err != nil {
+			lastError = "Failed to marshal URL: " + err.Error()
 			return nil
 		}
+		return C.CString(string(jsonBytes))
+	}
+	if unmErr != nil {
+		log.Printf("[NeteaseGetSongURL] UNM fallback failed for %d: %v", sid, unmErr)
+	}
 
-		if len(fallbackResponse.Data) > 0 {
-			url = fallbackResponse.Data[0].URL
-			size = fallbackResponse.Data[0].Size
-			musicType = fallbackResponse.Data[0].Type
-			if fallbackResponse.Data[0].FreeTrialInfo != nil {
-				isTrial = true
-			}
+	// 3. UNM 未匹配到，但官方有试听流 -> 降级返回试听音频
+	if eapiURL != "" {
+		log.Printf("[NeteaseGetSongURL] Downgrading to trial stream for %d: %s", sid, eapiURL[:min(50, len(eapiURL))])
+		result := SongURL{
+			ID:      sid,
+			URL:     eapiURL,
+			Size:    eapiSize,
+			Type:    eapiType,
+			IsTrial: true,
 		}
+		jsonBytes, err := json.Marshal(result)
+		if err != nil {
+			lastError = "Failed to marshal URL: " + err.Error()
+			return nil
+		}
+		return C.CString(string(jsonBytes))
 	}
 
-	if url == "" {
-		lastError = "No URL available for this song (tried both APIs)"
-		return nil
-	}
-
-	// 确保类型不为空
-	if musicType == "" {
-		musicType = "mp3"
-	}
-
-	log.Printf("[NeteaseGetSongURL] songId=%d, isTrial=%v, url=%s", int64(songId), isTrial, url[:min(50, len(url))])
-
-	result := SongURL{
-		ID:      int64(songId),
-		URL:     url,
-		Size:    size,
-		Type:    musicType,
-		IsTrial: isTrial,
-	}
-
-	jsonBytes, err := json.Marshal(result)
-	if err != nil {
-		lastError = "Failed to marshal URL: " + err.Error()
-		return nil
-	}
-
-	return C.CString(string(jsonBytes))
+	// 4. 全部失败
+	lastError = fmt.Sprintf("No URL available for song %d (official returned empty and UNM found no match)", sid)
+	return nil
 }
 
 //export NeteaseGetLastError
@@ -664,11 +858,24 @@ func NeteaseGetSongLyric(songId C.longlong) *C.char {
 // go-musicfox/netease-music 的 ApplyRequestStrategy 会注入 NMTID=some_random_id_from_strategy
 // 这个字面量值会被网易云服务器检测为异常，返回 -462
 func fixStrategyCookies(jar http.CookieJar) {
-	u, _ := url.Parse("https://music.163.com")
+	if jar == nil {
+		return
+	}
 	realNMTID := fmt.Sprintf("%x", time.Now().UnixNano())
-	jar.SetCookies(u, []*http.Cookie{
-		{Name: "NMTID", Value: realNMTID},
-	})
+	targets := []string{
+		"https://music.163.com",
+		"https://music.163.com/",
+		"https://music.163.com/weapi/nuser/account",
+		"https://music.163.com/weapi",
+		"https://interface.music.163.com",
+	}
+	for _, target := range targets {
+		if u, err := url.Parse(target); err == nil {
+			jar.SetCookies(u, []*http.Cookie{
+				{Name: "NMTID", Value: realNMTID},
+			})
+		}
+	}
 }
 
 //export NeteaseLogout

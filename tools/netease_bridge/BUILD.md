@@ -23,7 +23,8 @@ cd ../gmfx/netease_bridge
 go mod tidy          # 或按需 go get，再 go mod vendor
 
 # 4. 编译（产物：ChillNetease.dll + ChillNetease.h）
-go build -buildmode=c-shared -o ChillNetease.dll .
+# 注意：Windows 64 位平台必须带上 -ldflags="-s -w" 避免 PE Section 头未对齐触发 0x8007000B (WinError 193)
+go build -mod=mod -ldflags="-s -w" -buildmode=c-shared -o ChillNetease.dll .
 ```
 
 ## 导出接口（C# P/Invoke 侧）
