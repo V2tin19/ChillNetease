@@ -81,9 +81,9 @@ namespace ChillNetease.Plugin
             // 触发导入完成事件，通知游戏 UI 刷新
             try
             {
-                var subject = Traverse.Create(__instance)
-                    .Field("_onCompleteImportMusic")
-                    .GetValue<Subject<Unit>>();
+                var tr = Traverse.Create(__instance);
+                var subject = tr.Field("onCompleteImportMusic").GetValue<Subject<Unit>>()
+                    ?? tr.Field("_onCompleteImportMusic").GetValue<Subject<Unit>>();
                 subject?.OnNext(Unit.Default);
             }
             catch (Exception ex)
@@ -288,6 +288,33 @@ namespace ChillNetease.Plugin
                 Plugin.LogWarn("[Netease] SetShuffle 接管失败（放行原方法）: " + ex.Message);
             }
             return true;
+        }
+    }
+
+    /// <summary>
+    /// 存档保护：游戏保存音乐设置（MusicSettingV2.SaveReady）时，
+    /// 禁止将插件的虚拟分类 NeteaseTag (32) 写入本地/Steam 云存档——
+    /// 否则玩家卸载插件或重装游戏后，游戏按 Tag=32 筛选自带曲库会得到空白播放列表。
+    /// </summary>
+    [HarmonyPatch(typeof(Bulbul.MusicSettingV2), "SaveReady")]
+    public static class MusicSettingSavePatch
+    {
+        [HarmonyPostfix]
+        private static void SaveReady_Postfix(Bulbul.MusicSettingV2 __instance)
+        {
+            try
+            {
+                var field = Traverse.Create(__instance).Field("_audioTagForSave");
+                var savedTag = field.GetValue<AudioTag>();
+                if (savedTag == PlaylistLink.NeteaseTag)
+                {
+                    field.SetValue(PlaylistLink.SafeTagForSave);
+                }
+            }
+            catch (Exception ex)
+            {
+                Plugin.LogWarn("[Netease] SaveReady 存档保护异常（可忽略）: " + ex.Message);
+            }
         }
     }
 }

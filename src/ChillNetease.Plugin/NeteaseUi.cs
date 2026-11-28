@@ -244,10 +244,8 @@ namespace ChillNetease.Plugin
                 _warmupRows = 3;
                 // 打开时刷新本地导入歌单快照（含其他处增删后的最新状态）
                 if (PlaylistStore.Loaded) _imported = PlaylistStore.Snapshot();
-                // 打开面板时把游戏的音乐分类切回「网易云」：
-                // 用户之前在游戏里切去"原创/全部"听自带音乐后，从面板这里能一键切回来。
-                // 只在确实注入过歌单时做，避免无谓地动游戏的音乐列表。
-                if (PlaylistLink.InjectedCount > 0) PlaylistLink.EnsureNeteaseTag();
+                // 不再在打开面板时强行切到网易云分类（避免用户切回游戏自带音乐后被抢回），
+                // 仅在真正点播网易云歌曲或漫游FM时由 InjectPlaylist 切换。
                 // 打开时按登录态决定视图：未登录 → 显示二维码登录
                 if (Plugin.Bridge != null && Plugin.Bridge.IsLoggedIn)
                 {
@@ -377,7 +375,7 @@ namespace ChillNetease.Plugin
             EnsureStyles();
             string text = _glyphWarmupStage switch
             {
-                0 => "网易云音乐 已登录 未登录 隐藏 登出 搜索 导入 返回",
+                0 => "网易云音乐 已登录 未登录 隐藏 登出 搜索 导入 返回 自带音乐",
                 1 => "我的 收藏 漫游FM 私人推荐 歌曲列表 扫码登录 正在获取二维码",
                 _ => "加载中 获取播放地址 输入后搜索 选歌 播放 切换分组 导入的歌单可保留 首歌",
             };
@@ -880,42 +878,57 @@ namespace ChillNetease.Plugin
 
             Task.Run(() =>
             {
-                try { return Plugin.Bridge.GetPlaylistSongs(playlistId, true); }
-                catch { return null; }
-            }).ContinueWith(t =>
-            {
-                _searchLoading = false;
-                var songs = t.Result;
-                if (songs == null || songs.Count == 0)
-                {
-                    _searchError = "导入失败（" + (Plugin.Bridge?.LastError() ?? "未知错误") + "）";
-                    return;
-                }
-
-                // 取歌单名并保存到本地存档（重启后面板仍可见、可恢复注入）
-                string name = "歌单 " + playlistId;
                 try
                 {
-                    var detail = Plugin.Bridge.GetPlaylistDetail(playlistId);
-                    if (detail != null && !string.IsNullOrEmpty(detail.Name)) name = detail.Name;
+                    var songs = Plugin.Bridge.GetPlaylistSongs(playlistId, true);
+                    string name = "歌单 " + playlistId;
+                    if (songs != null && songs.Count > 0)
+                    {
+                        try
+                        {
+                            var detail = Plugin.Bridge.GetPlaylistDetail(playlistId);
+                            if (detail != null && !string.IsNullOrEmpty(detail.Name)) name = detail.Name;
+                        }
+                        catch { }
+                    }
+                    var err = Plugin.Bridge?.LastError();
+                    return (songs, name, err);
                 }
-                catch { }
-                PlaylistStore.Upsert(playlistId, name, songs);
-                _imported = PlaylistStore.Snapshot();
+                catch (Exception ex)
+                {
+                    return ((List<SongInfo>)null, "歌单 " + playlistId, ex.Message);
+                }
+            }).ContinueWith(t =>
+            {
+                var (songs, name, err) = t.Result;
+                // 注入与 UI 状态更新涉及 Unity API → 必须在主线程执行
+                RunOnMain(() =>
+                {
+                    _searchLoading = false;
+                    if (songs == null || songs.Count == 0)
+                    {
+                        _searchError = "导入失败（" + (err ?? "未知错误") + "）";
+                        return;
+                    }
 
-                _currentPlaylistId = playlistId;
-                PlaylistLink.InjectedPlaylistId = playlistId;
-                PlaylistLink.InjectPlaylist(songs, 0);
+                    // 保存到本地存档（重启后面板仍可见、可恢复注入）
+                    PlaylistStore.Upsert(playlistId, name, songs);
+                    _imported = PlaylistStore.Snapshot();
 
-                // 回到歌单视图（切到导入分组，让用户看到刚导入的歌单）
-                _view = View.Playlists;
-                _group = PlaylistGroup.Imported;
-                _imported = PlaylistStore.Snapshot();
-                _selected = 0;
-                _scrollOffset = 0;
-                _importingLink = false;
-                _viewSwitchTime = Time.unscaledTime;
-                ShowToast($"已导入「{Truncate(name, 14)}」（{songs.Count} 首）并保存到本地");
+                    _currentPlaylistId = playlistId;
+                    PlaylistLink.InjectedPlaylistId = playlistId;
+                    PlaylistLink.InjectPlaylist(songs, 0);
+
+                    // 回到歌单视图（切到导入分组，让用户看到刚导入的歌单）
+                    _view = View.Playlists;
+                    _group = PlaylistGroup.Imported;
+                    _imported = PlaylistStore.Snapshot();
+                    _selected = 0;
+                    _scrollOffset = 0;
+                    _importingLink = false;
+                    _viewSwitchTime = Time.unscaledTime;
+                    ShowToast($"已导入「{Truncate(name, 14)}」（{songs.Count} 首）并保存到本地");
+                });
             });
         }
 
@@ -1153,7 +1166,7 @@ namespace ChillNetease.Plugin
                 return;
             }
 
-            // 分组标签页（歌单视图，标题区下方）：我的 / 收藏 / 导入
+            // 分组标签页（歌单视图，标题区下方）：我的 / 收藏 / 导入 + 右侧「自带音乐」一键切回
             if (_view == View.Playlists && p.y >= WindowRect.y + 52 && p.y <= WindowRect.y + 80)
             {
                 for (int i = 0; i <= (int)PlaylistGroup.Imported; i++)
@@ -1164,6 +1177,18 @@ namespace ChillNetease.Plugin
                         SetGroup((PlaylistGroup)i);
                         return;
                     }
+                }
+                if (p.x >= WindowRect.x + WindowRect.width - 78 && p.x <= WindowRect.x + WindowRect.width - 8)
+                {
+                    if (PlaylistLink.RestoreGameMusicTag())
+                    {
+                        ShowToast("已切回游戏自带音乐");
+                    }
+                    else
+                    {
+                        ShowToast("切回自带音乐失败，请在游戏标签下拉框选择「全部」");
+                    }
+                    return;
                 }
             }
 
@@ -1350,8 +1375,11 @@ namespace ChillNetease.Plugin
                     GUI.Button(rect, tabNames[i], tabStyle);
                 }
                 _smallStyle.normal.textColor = new Color(0.6f, 0.6f, 0.6f);
-                GUI.Label(new Rect(WindowRect.x + 184, WindowRect.y + 58, 250, 20),
-                    "→ 切换分组 · 导入的歌单可保留", _smallStyle);
+                GUI.Label(new Rect(WindowRect.x + 184, WindowRect.y + 58, 174, 20),
+                    "→ 切换分组 · 导入可保留", _smallStyle);
+                // 右侧「自带音乐」一键切回游戏原生音乐列表
+                GUI.Button(new Rect(WindowRect.x + WindowRect.width - 78, WindowRect.y + 54, 70, 24),
+                    "自带音乐", _tabNormal);
             }
             else
             {

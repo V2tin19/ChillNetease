@@ -457,8 +457,9 @@ namespace ChillNetease.Plugin
                 // 触发游戏 UI 刷新事件（导入完成通知）
                 try
                 {
-                    var subject = Traverse.Create(service)
-                        .Field("_onCompleteImportMusic").GetValue<Subject<Unit>>();
+                    var tr = Traverse.Create(service);
+                    var subject = tr.Field("onCompleteImportMusic").GetValue<Subject<Unit>>()
+                        ?? tr.Field("_onCompleteImportMusic").GetValue<Subject<Unit>>();
                     subject?.OnNext(Unit.Default);
                 }
                 catch (Exception ex)
@@ -530,6 +531,13 @@ namespace ChillNetease.Plugin
             }
         }
 
+        /// <summary>切入网易云分类前记录的最后一个游戏原生分类（用于切回自带音乐与存档保护）。</summary>
+        private static AudioTag _lastNativeTag = AudioTag.All;
+
+        /// <summary>存档用的安全分类：绝不把虚拟分类 NeteaseTag (32) 写入游戏云存档。</summary>
+        public static AudioTag SafeTagForSave =>
+            _lastNativeTag != 0 && _lastNativeTag != NeteaseTag ? _lastNativeTag : AudioTag.All;
+
         /// <summary>
         /// 把游戏当前的音乐分类切到「网易云」（Tag=32）；本来就在该分类时不做任何事。
         /// 分类是 SaveDataManager.MusicSetting.CurrentAudioTag（R3 ReactiveProperty），
@@ -549,6 +557,10 @@ namespace ChillNetease.Plugin
                 if (prop == null) return false;
                 if (prop.CurrentValue == NeteaseTag) return true;
 
+                if (prop.CurrentValue != 0 && prop.CurrentValue != NeteaseTag)
+                {
+                    _lastNativeTag = prop.CurrentValue;
+                }
                 prop.Value = NeteaseTag;
                 Plugin.LogInfo("[Netease] 已切到「网易云」分类（游戏自带音乐仍在 原创/全部 等分类中）");
                 return true;
@@ -556,6 +568,37 @@ namespace ChillNetease.Plugin
             catch (Exception ex)
             {
                 Plugin.LogWarn("[Netease] 切换音乐分类失败: " + ex.Message);
+                return false;
+            }
+        }
+
+        /// <summary>
+        /// 一键切回游戏自带音乐（把 CurrentAudioTag 恢复为 SafeTagForSave，默认 AudioTag.All），
+        /// 游戏自身的标签订阅会自动重建为游戏原生曲库列表。
+        /// </summary>
+        public static bool RestoreGameMusicTag()
+        {
+            try
+            {
+                var save = Traverse.Create(typeof(SaveDataManager))
+                    .Property("Instance").GetValue<SaveDataManager>();
+                var setting = save?.MusicSetting;
+                if (setting == null) return false;
+
+                var prop = Traverse.Create(setting)
+                    .Field("CurrentAudioTag").GetValue<ReactiveProperty<AudioTag>>();
+                if (prop == null) return false;
+
+                var target = SafeTagForSave;
+                FmMoreProvider = null;
+                prop.Value = target;
+                try { Traverse.Create(save).Method("SaveMusicSetting").GetValue(); } catch { }
+                Plugin.LogInfo($"[Netease] 已切回游戏自带音乐分类: {target}");
+                return true;
+            }
+            catch (Exception ex)
+            {
+                Plugin.LogWarn("[Netease] 切回游戏自带音乐失败: " + ex.Message);
                 return false;
             }
         }

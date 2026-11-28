@@ -28,7 +28,6 @@ import (
 	unmProvider "github.com/cnsilvan/UnblockNeteaseMusic/provider"
 	"github.com/go-musicfox/go-musicfox/internal/storage"
 	"github.com/go-musicfox/go-musicfox/internal/structs"
-	"github.com/go-musicfox/go-musicfox/internal/netease"
 	"github.com/go-musicfox/netease-music/service"
 	"github.com/go-musicfox/netease-music/util"
 	"github.com/telanflow/cookiejar"
@@ -452,6 +451,195 @@ func NeteaseRefreshLogin() C.int {
 	return 1
 }
 
+// fetchPlaylistDetailAPI 直接调用网易云 /api/v6/playlist/detail（兜底 /api/v3/playlist/detail），
+// 绕开已下线返回 502 的 linuxapi (/api/linux/forward)。
+func fetchPlaylistDetailAPI(playlistId int64) ([]byte, error) {
+	jar := util.GetGlobalCookieJar()
+	endpoints := []string{
+		"https://music.163.com/api/v6/playlist/detail",
+		"https://music.163.com/api/v3/playlist/detail",
+	}
+	form := url.Values{}
+	form.Set("id", strconv.FormatInt(playlistId, 10))
+	form.Set("n", "100000")
+	form.Set("s", "8")
+	bodyStr := form.Encode()
+
+	client := &http.Client{Timeout: 12 * time.Second}
+	var lastErr error
+	for _, ep := range endpoints {
+		req, err := http.NewRequest("POST", ep, strings.NewReader(bodyStr))
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		req.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
+		req.Header.Set("Referer", "https://music.163.com")
+		if jar != nil {
+			u, _ := url.Parse(ep)
+			for _, c := range jar.Cookies(u) {
+				req.AddCookie(c)
+			}
+		}
+
+		resp, err := client.Do(req)
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		respBytes, readErr := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if readErr != nil {
+			lastErr = readErr
+			continue
+		}
+		if resp.StatusCode != 200 || len(respBytes) == 0 {
+			lastErr = fmt.Errorf("HTTP %d from %s", resp.StatusCode, ep)
+			continue
+		}
+		if code, err := jsonparser.GetInt(respBytes, "code"); err == nil && code != 200 {
+			lastErr = fmt.Errorf("API code %d from %s", code, ep)
+			continue
+		}
+		return respBytes, nil
+	}
+	if lastErr == nil {
+		lastErr = fmt.Errorf("playlist detail request failed")
+	}
+	return nil, lastErr
+}
+
+func parseTrackToSongInfo(value []byte) SongInfo {
+	var song SongInfo
+	if id, err := jsonparser.GetInt(value, "id"); err == nil {
+		song.ID = id
+	}
+	if name, err := jsonparser.GetString(value, "name"); err == nil {
+		song.Name = name
+	}
+	if dt, err := jsonparser.GetInt(value, "dt"); err == nil {
+		song.Duration = float64(dt) / 1000.0
+	}
+	_, _ = jsonparser.ArrayEach(value, func(ar []byte, dataType jsonparser.ValueType, offset int, err error) {
+		if name, err := jsonparser.GetString(ar, "name"); err == nil {
+			song.Artists = append(song.Artists, name)
+		}
+	}, "ar")
+	if albumName, err := jsonparser.GetString(value, "al", "name"); err == nil {
+		song.Album = albumName
+	}
+	if albumId, err := jsonparser.GetInt(value, "al", "id"); err == nil {
+		song.AlbumID = albumId
+	}
+	if coverUrl, err := jsonparser.GetString(value, "al", "picUrl"); err == nil {
+		song.CoverUrl = coverUrl
+	}
+	return song
+}
+
+// fetchPlaylistSongsDirect 拉取歌单歌曲（走 /api/v6/playlist/detail + weapi SongDetail 分批补齐），
+// 完全不依赖已下线的 linuxapi。
+func fetchPlaylistSongsDirect(playlistId int64, getAll bool) ([]SongInfo, error) {
+	resp, err := fetchPlaylistDetailAPI(playlistId)
+	if err != nil {
+		return nil, err
+	}
+
+	trackMap := make(map[int64]SongInfo)
+	var directTracks []SongInfo
+	_, _ = jsonparser.ArrayEach(resp, func(value []byte, dataType jsonparser.ValueType, offset int, err error) {
+		s := parseTrackToSongInfo(value)
+		if s.ID > 0 {
+			trackMap[s.ID] = s
+			directTracks = append(directTracks, s)
+		}
+	}, "playlist", "tracks")
+
+	if !getAll {
+		return directTracks, nil
+	}
+
+	var trackIds []int64
+	_, _ = jsonparser.ArrayEach(resp, func(value []byte, dataType jsonparser.ValueType, offset int, err error) {
+		if id, err := jsonparser.GetInt(value, "id"); err == nil && id > 0 {
+			trackIds = append(trackIds, id)
+		}
+	}, "playlist", "trackIds")
+
+	if len(trackIds) == 0 {
+		return directTracks, nil
+	}
+
+	// 收集尚未拿到详情的歌曲 ID
+	var missingIds []int64
+	for _, id := range trackIds {
+		if _, ok := trackMap[id]; !ok {
+			missingIds = append(missingIds, id)
+		}
+	}
+
+	// 每批 500 首通过 weapi SongDetailService 拉取
+	const batchSize = 500
+	if len(missingIds) > 0 {
+		var mu sync.Mutex
+		var wg sync.WaitGroup
+		sem := make(chan struct{}, 4) // 最多 4 并发，避免触发网易云限流
+		for start := 0; start < len(missingIds); start += batchSize {
+			end := start + batchSize
+			if end > len(missingIds) {
+				end = len(missingIds)
+			}
+			chunk := missingIds[start:end]
+			wg.Add(1)
+			go func(ids []int64) {
+				defer wg.Done()
+				sem <- struct{}{}
+				defer func() { <-sem }()
+
+				var b strings.Builder
+				for i, id := range ids {
+					if i > 0 {
+						b.WriteByte(',')
+					}
+					b.WriteString(strconv.FormatInt(id, 10))
+				}
+				s := service.SongDetailService{Ids: b.String()}
+				code, body := s.SongDetail()
+				if code != 200 || len(body) == 0 {
+					return
+				}
+				var parsed []SongInfo
+				_, _ = jsonparser.ArrayEach(body, func(value []byte, dataType jsonparser.ValueType, offset int, err error) {
+					song := parseTrackToSongInfo(value)
+					if song.ID > 0 {
+						parsed = append(parsed, song)
+					}
+				}, "songs")
+				if len(parsed) > 0 {
+					mu.Lock()
+					for _, song := range parsed {
+						trackMap[song.ID] = song
+					}
+					mu.Unlock()
+				}
+			}(chunk)
+		}
+		wg.Wait()
+	}
+
+	result := make([]SongInfo, 0, len(trackIds))
+	for _, id := range trackIds {
+		if s, ok := trackMap[id]; ok {
+			result = append(result, s)
+		}
+	}
+	if len(result) == 0 {
+		return directTracks, nil
+	}
+	return result, nil
+}
+
 //export NeteaseGetLikeSongs
 func NeteaseGetLikeSongs(getAll C.int) *C.char {
 	if currentUser == nil || currentUser.UserId == 0 {
@@ -459,38 +647,36 @@ func NeteaseGetLikeSongs(getAll C.int) *C.char {
 		return nil
 	}
 
-	songs, err := netease.FetchLikeSongs(currentUser.UserId, getAll != 0)
+	// 获取用户的第一个歌单（即"我喜欢的音乐"）
+	userPlaylists := service.UserPlaylistService{
+		Uid:    strconv.FormatInt(currentUser.UserId, 10),
+		Limit:  "1",
+		Offset: "0",
+	}
+	code, resp := userPlaylists.UserPlaylist()
+	if code != 200 {
+		lastError = "UserPlaylist API returned code: " + strconv.FormatFloat(code, 'f', 0, 64)
+		return nil
+	}
+	likePlaylistId, err := jsonparser.GetInt(resp, "playlist", "[0]", "id")
+	if err != nil || likePlaylistId <= 0 {
+		lastError = "Failed to find like playlist id"
+		return nil
+	}
+
+	songs, err := fetchPlaylistSongsDirect(likePlaylistId, getAll != 0)
 	if err != nil {
 		lastError = "Failed to fetch like songs: " + err.Error()
 		return nil
 	}
 
-	// 转换为导出格式
-	result := make([]SongInfo, len(songs))
-	for i, song := range songs {
-		artists := make([]string, len(song.Artists))
-		for j, artist := range song.Artists {
-			artists[j] = artist.Name
-		}
-		
-		// 获取封面 URL（带尺寸参数）
-		coverUrl := song.Album.PicUrl
-		if coverUrl != "" {
-			coverUrl = coverUrl + "?param=300y300" // 300x300 封面
-		}
-		
-		result[i] = SongInfo{
-			ID:       song.Id,
-			Name:     song.Name,
-			Duration: song.Duration.Seconds(),
-			Artists:  artists,
-			Album:    song.Album.Name,
-			AlbumID:  song.Album.Id,
-			CoverUrl: coverUrl,
+	for i := range songs {
+		if songs[i].CoverUrl != "" && !strings.Contains(songs[i].CoverUrl, "?param=") {
+			songs[i].CoverUrl = songs[i].CoverUrl + "?param=300y300"
 		}
 	}
 
-	jsonBytes, err := json.Marshal(result)
+	jsonBytes, err := json.Marshal(songs)
 	if err != nil {
 		lastError = "Failed to marshal songs: " + err.Error()
 		return nil
@@ -834,13 +1020,31 @@ func NeteaseGetSongLyric(songId C.longlong) *C.char {
 		return nil
 	}
 
-	lyricService := service.LyricService{
-		ID: strconv.FormatInt(int64(songId), 10),
+	ep := fmt.Sprintf("https://music.163.com/api/song/lyric?id=%d&lv=1&kv=1&tv=-1", int64(songId))
+	req, err := http.NewRequest("GET", ep, nil)
+	if err != nil {
+		lastError = "SongLyric request error: " + err.Error()
+		return nil
+	}
+	req.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36")
+	req.Header.Set("Referer", "https://music.163.com")
+	if jar := util.GetGlobalCookieJar(); jar != nil {
+		u, _ := url.Parse(ep)
+		for _, c := range jar.Cookies(u) {
+			req.AddCookie(c)
+		}
 	}
 
-	code, resp := lyricService.Lyric()
-	if code != 200 {
-		lastError = "SongLyric API returned code: " + strconv.FormatFloat(code, 'f', 0, 64)
+	client := &http.Client{Timeout: 8 * time.Second}
+	httpResp, err := client.Do(req)
+	if err != nil {
+		lastError = "SongLyric HTTP error: " + err.Error()
+		return nil
+	}
+	defer httpResp.Body.Close()
+	resp, err := io.ReadAll(httpResp.Body)
+	if err != nil || httpResp.StatusCode != 200 {
+		lastError = fmt.Sprintf("SongLyric API returned HTTP %d", httpResp.StatusCode)
 		return nil
 	}
 
@@ -1145,13 +1349,9 @@ func NeteaseGetPlaylistDetail(playlistId C.longlong) *C.char {
 		return nil
 	}
 
-	// 调用歌单详情 API
-	playlistDetail := service.PlaylistDetailService{
-		Id: strconv.FormatInt(int64(playlistId), 10),
-	}
-	code, response := playlistDetail.PlaylistDetail()
-	if code != 200 {
-		lastError = "PlaylistDetail API returned code: " + strconv.FormatFloat(code, 'f', 0, 64)
+	response, err := fetchPlaylistDetailAPI(int64(playlistId))
+	if err != nil {
+		lastError = "PlaylistDetail API failed: " + err.Error()
 		return nil
 	}
 
@@ -1183,36 +1383,7 @@ func NeteaseGetPlaylistDetail(playlistId C.longlong) *C.char {
 
 	// 解析歌曲列表
 	_, _ = jsonparser.ArrayEach(response, func(value []byte, dataType jsonparser.ValueType, offset int, err error) {
-		var song SongInfo
-		if id, err := jsonparser.GetInt(value, "id"); err == nil {
-			song.ID = id
-		}
-		if name, err := jsonparser.GetString(value, "name"); err == nil {
-			song.Name = name
-		}
-		if dt, err := jsonparser.GetInt(value, "dt"); err == nil {
-			song.Duration = float64(dt) / 1000.0
-		}
-
-		// 艺术家
-		_, _ = jsonparser.ArrayEach(value, func(ar []byte, dataType jsonparser.ValueType, offset int, err error) {
-			if name, err := jsonparser.GetString(ar, "name"); err == nil {
-				song.Artists = append(song.Artists, name)
-			}
-		}, "ar")
-
-		// 专辑
-		if albumName, err := jsonparser.GetString(value, "al", "name"); err == nil {
-			song.Album = albumName
-		}
-		if albumId, err := jsonparser.GetInt(value, "al", "id"); err == nil {
-			song.AlbumID = albumId
-		}
-		if coverUrl, err := jsonparser.GetString(value, "al", "picUrl"); err == nil {
-			song.CoverUrl = coverUrl
-		}
-
-		result.Songs = append(result.Songs, song)
+		result.Songs = append(result.Songs, parseTrackToSongInfo(value))
 	}, "playlist", "tracks")
 
 	jsonBytes, err := json.Marshal(result)
@@ -1235,34 +1406,10 @@ func NeteaseGetPlaylistSongs(playlistId C.longlong, getAll C.int) *C.char {
 		return nil
 	}
 
-	codeType, songs := netease.FetchSongsOfPlaylist(int64(playlistId), getAll == 1)
-	if codeType != 0 { // Success = 0
-		lastError = "FetchSongsOfPlaylist failed with code: " + strconv.Itoa(int(codeType))
+	result, err := fetchPlaylistSongsDirect(int64(playlistId), getAll == 1)
+	if err != nil {
+		lastError = "FetchSongsOfPlaylist failed: " + err.Error()
 		return nil
-	}
-
-	// 转换为 SongInfo 格式
-	result := make([]SongInfo, len(songs))
-	for i, s := range songs {
-		artists := make([]string, len(s.Artists))
-		for j, a := range s.Artists {
-			artists[j] = a.Name
-		}
-		
-		coverUrl := ""
-		if s.Album.PicUrl != "" {
-			coverUrl = s.Album.PicUrl
-		}
-
-		result[i] = SongInfo{
-			ID:       s.Id,
-			Name:     s.Name,
-			Duration: s.Duration.Seconds(), // time.Duration 转秒
-			Artists:  artists,
-			Album:    s.Album.Name,
-			AlbumID:  s.Album.Id,
-			CoverUrl: coverUrl,
-		}
 	}
 
 	jsonBytes, err := json.Marshal(result)
