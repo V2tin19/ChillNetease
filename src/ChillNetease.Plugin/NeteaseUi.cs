@@ -98,6 +98,10 @@ namespace ChillNetease.Plugin
         private static string _qrHint = "";    // 状态提示（待扫码/已扫待确认/失败）
         private static float _qrNextPollTime;  // 下次轮询时间
         private static bool _qrPolling;        // 正在轮询登录结果
+        private static bool _loginStateInited; // 是否已初始化登录态追踪
+        private static bool _wasLoggedIn;      // 上一次检测到的登录态（用于捕捉运行中途掉登录）
+        private static float _lastLoginCheckTime;
+        private static float _lastLoginPromptTime = -100f;
 
         // ---- 搜索 ----
         private static string _searchQuery = "";
@@ -311,6 +315,8 @@ namespace ChillNetease.Plugin
             MusicImporter.Pump();
             // 启动恢复：MusicService 捕获后，把上次导入的歌单重新注入游戏播放列表（不自动播放）
             TryRestoreImported();
+            // 检测运行中途掉登录（每 2 秒检查一次内存态，零网络开销）
+            CheckLoginSession();
             // 登录二维码轮询（未登录视图）
             PollQrLogin();
             // 导入失败 → 面板提示（消费一次）
@@ -1091,10 +1097,74 @@ namespace ChillNetease.Plugin
             }, TaskScheduler.FromCurrentSynchronizationContext());
         }
 
+        /// <summary>
+        /// 捕捉运行中途掉登录：每 2 秒检查一次 Bridge.IsLoggedIn（纯内存读，无网络阻塞）。
+        /// 一旦发现从"已登录"变为"未登录"，自动弹出面板并展示登录二维码提示。
+        /// </summary>
+        private static void CheckLoginSession()
+        {
+            if (Plugin.Bridge == null || !Plugin.Bridge.IsInitialized) return;
+            if (Time.unscaledTime - _lastLoginCheckTime < 2f) return;
+            _lastLoginCheckTime = Time.unscaledTime;
+
+            bool loggedIn = Plugin.Bridge.IsLoggedIn;
+            if (!_loginStateInited)
+            {
+                _loginStateInited = true;
+                _wasLoggedIn = loggedIn;
+                return;
+            }
+            if (_wasLoggedIn && !loggedIn)
+            {
+                _wasLoggedIn = false;
+                Plugin.LogWarn("[Netease] 检测到登录态已失效，自动弹出扫码登录提示");
+                NotifyLoginRequired("网易云登录已过期，请重新扫码登录");
+            }
+            else if (loggedIn)
+            {
+                _wasLoggedIn = true;
+            }
+        }
+
+        /// <summary>
+        /// 登录失效或未登录需要扫码时调用（主线程）：自动展开面板切到二维码登录页并给出明显提示。
+        /// 内置 15 秒防打扰冷却（若面板已在登录页则只刷新提示，不重复拉二维码）。
+        /// </summary>
+        public static void NotifyLoginRequired(string reason)
+        {
+            RunOnMain(() =>
+            {
+                var msg = string.IsNullOrEmpty(reason) ? "网易云登录已失效，请重新扫码登录" : reason;
+                if (_windowOpen && _view == View.Login)
+                {
+                    ShowToast(msg, 5f);
+                    return;
+                }
+                if (Time.unscaledTime - _lastLoginPromptTime < 15f)
+                {
+                    ShowToast(msg, 4f);
+                    return;
+                }
+                _lastLoginPromptTime = Time.unscaledTime;
+                _windowOpen = true;
+                _view = View.Login;
+                _selected = 0;
+                _scrollOffset = 0;
+                _viewSwitchTime = Time.unscaledTime;
+                _warmupActive = true;
+                _warmupRows = 3;
+                StartQrFlow();
+                ShowToast(msg, 6f);
+                Plugin.LogInfo("[Netease] 已弹出登录二维码提示: " + msg);
+            });
+        }
+
         /// <summary>二维码登录成功：刷新登录态、加载歌单、进入歌单视图。</summary>
         private static void OnQrLoginSuccess()
         {
             try { Plugin.Bridge.RefreshLogin(); } catch { }
+            _wasLoggedIn = true;
+            _loginStateInited = true;
             Plugin.ResetAfterLogin();
             _view = View.Playlists;
             _selected = 0;
@@ -1108,6 +1178,7 @@ namespace ChillNetease.Plugin
         /// <summary>退出登录：清状态并回到登录视图。</summary>
         private static void LogoutAccount()
         {
+            _wasLoggedIn = false;
             try
             {
                 var ok = Plugin.Bridge != null && Plugin.Bridge.Logout();
@@ -1308,10 +1379,10 @@ namespace ChillNetease.Plugin
             }
         }
 
-        private static void ShowToast(string msg)
+        private static void ShowToast(string msg, float duration = 2.5f)
         {
             _toast = msg;
-            _toastUntil = Time.unscaledTime + 2.5f;
+            _toastUntil = Time.unscaledTime + duration;
         }
 
         // ---------------- 渲染 ----------------

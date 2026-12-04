@@ -34,15 +34,71 @@ import (
 )
 
 var (
-	initialized    bool
-	initMutex      sync.Mutex
-	currentUser    *structs.User
-	lastError      string
-	dataDir        string
-	currentVipType int
-	unmOnce        sync.Once
-	eapiKey        = []byte("e82ckenh8dichen8")
+	initialized        bool
+	initMutex          sync.Mutex
+	sessionMutex       sync.Mutex
+	currentUser        *structs.User
+	lastError          string
+	dataDir            string
+	currentVipType     int
+	lastOnlineCheckAt  time.Time
+	keepAliveOnce      sync.Once
+	unmOnce            sync.Once
+	eapiKey            = []byte("e82ckenh8dichen8")
 )
+
+func invalidateSession(reason string) {
+	sessionMutex.Lock()
+	defer sessionMutex.Unlock()
+	if currentUser != nil || currentVipType != 0 {
+		log.Printf("[Session] Invalidated (%s)", reason)
+		currentUser = nil
+		currentVipType = 0
+	}
+}
+
+// verifySessionThrottled 在后台节流校验在线登录态（避免频繁请求，同时及时发现掉登录）。
+func verifySessionThrottled(minInterval time.Duration, reason string) {
+	sessionMutex.Lock()
+	if currentUser == nil || time.Since(lastOnlineCheckAt) < minInterval {
+		sessionMutex.Unlock()
+		return
+	}
+	lastOnlineCheckAt = time.Now()
+	sessionMutex.Unlock()
+
+	go func() {
+		if !checkOnlineLogin(util.GetGlobalCookieJar()) {
+			invalidateSession(reason)
+		}
+	}()
+}
+
+// startSessionKeepAlive 启动后台定时保活（每 25 分钟续期 Cookie 并校验在线会话）。
+func startSessionKeepAlive() {
+	keepAliveOnce.Do(func() {
+		go func() {
+			ticker := time.NewTicker(25 * time.Minute)
+			defer ticker.Stop()
+			for range ticker.C {
+				sessionMutex.Lock()
+				loggedIn := currentUser != nil && currentUser.UserId > 0
+				sessionMutex.Unlock()
+				if !loggedIn {
+					continue
+				}
+				// 先尝试续期登录 Cookie，防止长时间挂机掉登录
+				(&service.LoginRefreshService{}).LoginRefresh()
+				// 再校验在线会话有效性（网络波动会放行，仅服务端明确返回 301/400/-462 时判失效）
+				if !checkOnlineLogin(util.GetGlobalCookieJar()) {
+					invalidateSession("periodic keep-alive check failed")
+				} else {
+					log.Printf("[Session] Periodic keep-alive succeeded")
+				}
+			}
+		}()
+	})
+}
 
 func initUNM() {
 	unmOnce.Do(func() {
@@ -180,6 +236,11 @@ func fetchSongUrlEapi(songId int64, qualityStr string) (string, int64, string, b
 	var parsed eapiSongUrlResponse
 	if err := json.Unmarshal(body, &parsed); err != nil {
 		return "", 0, "", false, err
+	}
+
+	if parsed.Code == 301 || parsed.Code == -462 {
+		invalidateSession(fmt.Sprintf("EAPI song url returned code %d", parsed.Code))
+		return "", 0, "", false, fmt.Errorf("session expired (code %d)", parsed.Code)
 	}
 
 	if len(parsed.Data) == 0 {
@@ -366,6 +427,7 @@ func NeteaseInit(dataDirC *C.char) C.int {
 	}
 
 	initialized = true
+	startSessionKeepAlive()
 	return 1
 }
 
@@ -724,7 +786,10 @@ func NeteaseGetSongURL(songId C.longlong, quality *C.char) *C.char {
 		return C.CString(string(jsonBytes))
 	}
 
-	// 2. 官方返回空或仅试听片段（VIP限制或无版权）-> 尝试第三方 UNM (酷我/酷狗/咪咕) 兜底
+	// 2. 官方返回空或仅试听片段（VIP限制或无版权）-> 若当前为 VIP 账号，节流复检一次是否掉登录
+	if currentUser != nil && currentVipType > 0 {
+		verifySessionThrottled(60*time.Second, "VIP track returned trial/empty")
+	}
 	log.Printf("[NeteaseGetSongURL] Official track unavailable or trial (isTrial=%v, urlLen=%d), trying UNM for %d", isTrial, len(eapiURL), sid)
 	unmURL, unmSize, unmType, unmErr := fetchSongUrlUNM(sid, qualityStr)
 	if unmErr == nil && unmURL != "" {
@@ -907,6 +972,9 @@ func NeteaseGetPersonalFM() *C.char {
 	code, resp := fmService.PersonalFm()
 
 	if code != 200 {
+		if int(code) == 301 || int(code) == -462 {
+			invalidateSession(fmt.Sprintf("PersonalFM HTTP/API code %.0f", code))
+		}
 		lastError = "PersonalFM API returned code: " + strconv.FormatFloat(code, 'f', 0, 64)
 		return nil
 	}
@@ -936,9 +1004,14 @@ func NeteaseGetPersonalFM() *C.char {
 	}
 
 	if response.Code != 200 {
+		if response.Code == 301 || response.Code == -462 {
+			invalidateSession(fmt.Sprintf("PersonalFM response code %d", response.Code))
+		}
 		lastError = "PersonalFM operation failed with code: " + strconv.FormatInt(response.Code, 10)
 		return nil
 	}
+	// 漫游 FM 偶发在掉登录时仍返回 200（通用推荐），拉取时节流校验一次在线态
+	verifySessionThrottled(5*time.Minute, "PersonalFM session verify failed")
 
 	// 转换为导出格式
 	result := make([]SongInfo, len(response.Data))

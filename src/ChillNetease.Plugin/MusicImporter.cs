@@ -178,7 +178,12 @@ namespace ChillNetease.Plugin
         /// <summary>开始导入一首歌（联网流式，单曲模式：加载完成 AddMusicItem + 播放）。</summary>
         public static void StartImport(SongInfo song, AudioQuality quality = AudioQuality.ExHigh)
         {
-            if (Plugin.Bridge == null || !Plugin.Bridge.IsLoggedIn) return;
+            if (Plugin.Bridge == null || !Plugin.Bridge.IsLoggedIn)
+            {
+                LastFailure = "登录已失效，请重新扫码";
+                NeteaseUi.NotifyLoginRequired("网易云登录已失效，请重新扫码登录");
+                return;
+            }
             if (Current != null) return; // 已有导入进行中
 
             Current = new PendingImport { Song = song };
@@ -192,7 +197,12 @@ namespace ChillNetease.Plugin
         /// </summary>
         public static void StartLoadInto(GameAudioInfo target, SongInfo song, Action onReady)
         {
-            if (Plugin.Bridge == null || !Plugin.Bridge.IsLoggedIn) return;
+            if (Plugin.Bridge == null || !Plugin.Bridge.IsLoggedIn)
+            {
+                LastFailure = "登录已失效，请重新扫码";
+                NeteaseUi.NotifyLoginRequired("网易云登录已失效，请重新扫码登录");
+                return;
+            }
             if (Current != null)
             {
                 try { Current.Dispose(); } catch { }
