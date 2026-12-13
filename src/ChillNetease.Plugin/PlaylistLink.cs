@@ -297,12 +297,22 @@ namespace ChillNetease.Plugin
                         }
                     }
                     int pick;
-                    int guard = 0;
-                    do
+                    int planned = _plannedShuffle;
+                    _plannedShuffle = -1;
+                    if (direction > 0 && planned >= 0 && planned < _fullSongs.Count && planned != playingFull)
                     {
-                        pick = rng.Next(_fullSongs.Count);
-                        guard++;
-                    } while (pick == playingFull && _fullSongs.Count > 1 && guard < 30);
+                        // 开播时已经抽好并预取了这一首 → 直接用，切歌零等待
+                        pick = planned;
+                    }
+                    else
+                    {
+                        int guard = 0;
+                        do
+                        {
+                            pick = rng.Next(_fullSongs.Count);
+                            guard++;
+                        } while (pick == playingFull && _fullSongs.Count > 1 && guard < 30);
+                    }
 
                     if (pick >= windowCount && !TryExtendWindow(pick + 1))
                     {
@@ -422,6 +432,7 @@ namespace ChillNetease.Plugin
                 FmMoreProvider = fmMoreProvider;
 
                 _fullSongs = songs != null ? new List<SongInfo>(songs) : new List<SongInfo>();
+                _plannedShuffle = -1; // 换了歌单，之前抽好的下一首作废
                 UuidSongCache.Clear();
                 UuidAudioMap.Clear();
 
@@ -535,8 +546,16 @@ namespace ChillNetease.Plugin
         private static AudioTag _lastNativeTag = AudioTag.All;
 
         /// <summary>存档用的安全分类：绝不把虚拟分类 NeteaseTag (32) 写入游戏云存档。</summary>
-        public static AudioTag SafeTagForSave =>
-            _lastNativeTag != 0 && _lastNativeTag != NeteaseTag ? _lastNativeTag : AudioTag.All;
+        /// AudioTag 是位标志（Original=1 … Local=16，All=31），网易云借用的是 32 这一位。
+        /// 玩家在网易云分类下点游戏标签栏时，游戏会按位叠加，得到 33（原创|网易云）这类组合值——
+        /// 必须把 32 这一位剥掉，否则"切回自带音乐"切到的仍含网易云，看起来像没反应。
+        public static AudioTag SafeTagForSave => StripNetease(_lastNativeTag);
+
+        private static AudioTag StripNetease(AudioTag tag)
+        {
+            var native = (AudioTag)((int)tag & ~(int)NeteaseTag);
+            return native != 0 ? native : AudioTag.All;
+        }
 
         /// <summary>
         /// 把游戏当前的音乐分类切到「网易云」（Tag=32）；本来就在该分类时不做任何事。
@@ -559,7 +578,7 @@ namespace ChillNetease.Plugin
 
                 if (prop.CurrentValue != 0 && prop.CurrentValue != NeteaseTag)
                 {
-                    _lastNativeTag = prop.CurrentValue;
+                    _lastNativeTag = StripNetease(prop.CurrentValue);
                 }
                 prop.Value = NeteaseTag;
                 Plugin.LogInfo("[Netease] 已切到「网易云」分类（游戏自带音乐仍在 原创/全部 等分类中）");
@@ -590,10 +609,21 @@ namespace ChillNetease.Plugin
                 if (prop == null) return false;
 
                 var target = SafeTagForSave;
+                var before = prop.CurrentValue;
                 FmMoreProvider = null;
+                InjectedPlaylistId = -1; // 之后再点网易云歌会重新注入、切回网易云分类
                 prop.Value = target;
                 try { Traverse.Create(save).Method("SaveMusicSetting").GetValue(); } catch { }
-                Plugin.LogInfo($"[Netease] 已切回游戏自带音乐分类: {target}");
+                Plugin.LogInfo($"[Netease] 已切回游戏自带音乐分类: {before} → {target}");
+
+                // 正在播的是网易云歌 → 换成新列表的第一首，切换立刻可感知
+                var service = MusicServicePatches.CurrentInstance;
+                var playing = service?.PlayingMusic;
+                var list = service?.CurrentPlayList;
+                if (playing != null && IsNetease(playing) && list != null && list.Count > 0 && !IsNetease(list[0]))
+                {
+                    service.PlayMusicInPlaylist(0);
+                }
                 return true;
             }
             catch (Exception ex)
@@ -655,7 +685,13 @@ namespace ChillNetease.Plugin
         public static bool TryLoadAndPlay(GameAudioInfo audio, int index, MusicService service)
         {
             if (!IsNetease(audio)) return false;
-            if (audio.AudioClip != null) return false; // 已加载 → 放行，真正播放
+            if (audio.AudioClip != null)
+            {
+                // 已加载（含预取好的）→ 放行，真正播放；顺手预取再下一首
+                MusicImporter.RememberLoaded(audio);
+                PrefetchAfter(index, service);
+                return false;
+            }
 
             if (!UuidSongCache.TryGetValue(audio.UUID, out var song))
             {
@@ -677,6 +713,45 @@ namespace ChillNetease.Plugin
                 }
             });
             return true; // 已拦截，等加载完成再播
+        }
+
+        /// <summary>
+        /// 随机模式下提前抽好的"下一首"（_fullSongs 索引，-1 = 无）。
+        /// 开播时抽签并预取，TryAdjacent 往后切时优先用它，保证预取的正是接下来要播的那首。
+        /// </summary>
+        private static int _plannedShuffle = -1;
+
+        /// <summary>
+        /// 预取 <paramref name="index"/> 之后要播的那首：顺序模式 = 下一首；随机模式 = 现在就抽好下一首。
+        /// 这样一首放完自动切歌 / 按"下一首"时 Clip 已就绪，不用再等下载。
+        /// </summary>
+        private static void PrefetchAfter(int index, MusicService service)
+        {
+            try
+            {
+                if (service == null) return;
+                var list = service.CurrentPlayList;
+                if (list == null || list.Count == 0) return;
+                int next = index + 1;
+                if (service.IsShuffle)
+                {
+                    // 只在已注入的窗口里抽（不为了预取去扩窗）
+                    int window = CountNetease(list);
+                    if (window <= 1) return;
+                    var rng = new Random();
+                    do { next = rng.Next(window); } while (next == index);
+                    _plannedShuffle = next;
+                }
+                if (next < 0 || next >= list.Count) return;
+                var audio = list[next];
+                if (!IsNetease(audio) || audio.AudioClip != null) return;
+                if (!UuidSongCache.TryGetValue(audio.UUID, out var song)) return;
+                MusicImporter.Prefetch(audio, song);
+            }
+            catch (Exception ex)
+            {
+                Plugin.LogWarn("[Netease] 预取下一首失败（可忽略）: " + ex.Message);
+            }
         }
     }
 }

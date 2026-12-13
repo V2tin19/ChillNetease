@@ -136,21 +136,38 @@ namespace ChillNetease.Plugin
         private static string _toast = "";
         private static float _toastUntil;
 
-        private const float LineH = 26f;
-        private const float HeaderH = 84f;
-        private const float FooterH = 26f;
-        private static Rect WindowRect = new Rect(16, 36, 440, 470); // y 由 Tick 按屏幕居中覆盖
+        private const float LineH = 30f;
+        private const float FooterH = 30f;
+        private static Rect WindowRect = new Rect(16, 36, 420, 480); // x/y 由 Tick 覆盖（顶部居中）
+
+        // ---- 配色：一个中性深色 + 一个暖琥珀强调色（只用在选中/当前/可操作处）----
+        private static readonly Color ColText = new Color(0.95f, 0.95f, 0.96f);
+        private static readonly Color ColSub = new Color(0.78f, 0.78f, 0.80f);
+        private static readonly Color ColMuted = new Color(0.58f, 0.58f, 0.62f);
+        private static readonly Color ColFaint = new Color(0.45f, 0.45f, 0.49f);
+        private static readonly Color ColAccent = new Color(0.96f, 0.76f, 0.45f);
+        private static readonly Color ColDanger = new Color(0.93f, 0.48f, 0.45f);
 
         // GUI 样式：惰性初始化（不能在静态构造函数里访问 GUI.skin——不在 OnGUI 上下文会抛异常）
-        private static GUIStyle _rowStyle;
-        private static GUIStyle _selectedStyle;
-        private static GUIStyle _headerStyle;
-        private static GUIStyle _smallStyle;
-        private static GUIStyle _toastStyle;
-        private static GUIStyle _titleStyle;
-        private static GUIStyle _tabNormal;      // 分组标签：未选中（扁平深色）
-        private static GUIStyle _tabSelected;    // 分组标签：选中（暖黄高亮，与歌曲选中行统一）
+        private static GUIStyle _rowStyle;     // 列表行文字
+        private static GUIStyle _metaStyle;    // 行尾灰色小字（右对齐）
+        private static GUIStyle _smallStyle;   // 提示/状态小字
+        private static GUIStyle _titleStyle;   // 标题
+        private static GUIStyle _tabStyle;     // 分组标签文字
+        private static GUIStyle _iconStyle;    // 文字按钮（居中）
+        private static GUIStyle _centerStyle;  // 居中小字
+        private static GUIStyle _inputStyle;   // 输入框文字
+        private static GUIStyle _panelBg, _menuBg, _hoverBg, _selectedBg, _inputBg, _qrBg;
+        private static Texture2D _accentTex, _lineTex;
         private static bool _stylesReady;
+
+        // ---- 渲染期状态 ----
+        private static Vector2 _pointer;
+        private static bool _pointerValid;
+        private static bool _menuOpen;               // 右上角 ··· 菜单
+        private static string _currentPlaylistName;  // 歌曲视图标题
+        private static string _nickCache = "";
+        private static float _nickRefreshAt;
 
         // ---- 首帧渲染摊平（避免按 F6 时一次烘焙大量中文字形导致顿卡）----
         /// <summary>预热中：面板刚打开时只画少量行，逐帧增加。</summary>
@@ -165,53 +182,44 @@ namespace ChillNetease.Plugin
         private static void EnsureStyles()
         {
             if (_stylesReady) return;
-            _rowStyle = new GUIStyle(GUI.skin.box)
-            {
-                fontSize = 13,
-                alignment = TextAnchor.MiddleLeft,
-                padding = new RectOffset(8, 4, 0, 0),
-                normal = { background = MakeTex(new Color(0.12f, 0.12f, 0.12f, 0.85f)) }
-            };
-            _selectedStyle = new GUIStyle(GUI.skin.box)
-            {
-                fontSize = 13,
-                alignment = TextAnchor.MiddleLeft,
-                padding = new RectOffset(8, 4, 0, 0),
-                normal = { background = MakeTex(new Color(0.25f, 0.2f, 0.05f, 0.9f)) }
-            };
-            _headerStyle = new GUIStyle(GUI.skin.label) { fontSize = 15, fontStyle = FontStyle.Bold };
-            _smallStyle = new GUIStyle(GUI.skin.label) { fontSize = 12 };
-            _toastStyle = new GUIStyle(GUI.skin.label) { fontSize = 12 };
-            _titleStyle = new GUIStyle(GUI.skin.label) { fontSize = 17, fontStyle = FontStyle.Bold };
 
-            // 分组标签：用纯色背景替换默认按钮皮肤（默认的灰渐变太重），选中态与歌曲选中行同色系
-            _tabNormal = new GUIStyle(GUI.skin.button)
+            // 中文用系统雅黑（Unity 默认字体回退出来的中文发虚、字重不一）；取不到就沿用默认字体
+            Font font = null;
+            try
             {
-                fontSize = 12,
-                alignment = TextAnchor.MiddleCenter
-            };
-            _tabNormal.normal.background = MakeTex(new Color(0.13f, 0.13f, 0.15f, 0.85f));
-            _tabNormal.hover.background = MakeTex(new Color(0.19f, 0.19f, 0.22f, 0.9f));
-            _tabNormal.active.background = MakeTex(new Color(0.24f, 0.24f, 0.27f, 0.9f));
-            _tabNormal.focused.background = MakeTex(new Color(0.13f, 0.13f, 0.15f, 0.85f));
-            _tabNormal.normal.textColor = new Color(0.78f, 0.78f, 0.8f);
-            _tabNormal.hover.textColor = new Color(0.92f, 0.92f, 0.94f);
-            _tabNormal.active.textColor = new Color(0.92f, 0.92f, 0.94f);
-            _tabNormal.focused.textColor = new Color(0.78f, 0.78f, 0.8f);
+                font = Font.CreateDynamicFontFromOSFont(new[] { "Microsoft YaHei UI", "Microsoft YaHei", "PingFang SC", "SimHei", "Segoe UI Symbol" }, 14);
+            }
+            catch { }
 
-            _tabSelected = new GUIStyle(GUI.skin.button)
+            GUIStyle Text(int size, TextAnchor anchor, FontStyle fs = FontStyle.Normal) => new GUIStyle
             {
-                fontSize = 12,
-                alignment = TextAnchor.MiddleCenter
+                font = font,
+                fontSize = size,
+                fontStyle = fs,
+                alignment = anchor,
+                clipping = TextClipping.Clip,
+                wordWrap = false,
+                richText = false,
+                normal = { textColor = ColText },
             };
-            _tabSelected.normal.background = MakeTex(new Color(0.30f, 0.24f, 0.06f, 0.95f));
-            _tabSelected.hover.background = MakeTex(new Color(0.34f, 0.28f, 0.08f, 0.95f));
-            _tabSelected.active.background = MakeTex(new Color(0.36f, 0.30f, 0.10f, 0.95f));
-            _tabSelected.focused.background = MakeTex(new Color(0.30f, 0.24f, 0.06f, 0.95f));
-            _tabSelected.normal.textColor = new Color(1f, 0.85f, 0.2f);
-            _tabSelected.hover.textColor = new Color(1f, 0.88f, 0.3f);
-            _tabSelected.active.textColor = new Color(1f, 0.88f, 0.3f);
-            _tabSelected.focused.textColor = new Color(1f, 0.85f, 0.2f);
+
+            _rowStyle = Text(14, TextAnchor.MiddleLeft);
+            _metaStyle = Text(12, TextAnchor.MiddleRight);
+            _smallStyle = Text(12, TextAnchor.MiddleLeft);
+            _titleStyle = Text(15, TextAnchor.MiddleLeft, FontStyle.Bold);
+            _tabStyle = Text(13, TextAnchor.MiddleCenter);
+            _iconStyle = Text(13, TextAnchor.MiddleCenter);
+            _centerStyle = Text(12, TextAnchor.MiddleCenter);
+            _inputStyle = Text(14, TextAnchor.MiddleLeft);
+
+            _panelBg = Rounded(new Color(0.07f, 0.07f, 0.08f, 0.93f), new Color(1f, 1f, 1f, 0.09f), 10);
+            _menuBg = Rounded(new Color(0.12f, 0.12f, 0.13f, 0.98f), new Color(1f, 1f, 1f, 0.12f), 8);
+            _hoverBg = Rounded(new Color(1f, 1f, 1f, 0.045f), Color.clear, 6);
+            _selectedBg = Rounded(new Color(1f, 1f, 1f, 0.085f), Color.clear, 6);
+            _inputBg = Rounded(new Color(1f, 1f, 1f, 0.06f), new Color(1f, 1f, 1f, 0.08f), 8);
+            _qrBg = Rounded(Color.white, Color.clear, 8);
+            _accentTex = MakeTex(ColAccent);
+            _lineTex = MakeTex(new Color(1f, 1f, 1f, 0.07f));
             _stylesReady = true;
         }
 
@@ -221,6 +229,42 @@ namespace ChillNetease.Plugin
             t.SetPixel(0, 0, c);
             t.Apply();
             return t;
+        }
+
+        /// <summary>
+        /// 圆角矩形背景（九宫格拉伸）：运行时生成一张小贴图，角做 1px 抗锯齿，可带 1px 描边。
+        /// </summary>
+        private static GUIStyle Rounded(Color fill, Color border, int radius)
+        {
+            int size = radius * 2 + 2;
+            var tex = new Texture2D(size, size, TextureFormat.RGBA32, false)
+            {
+                wrapMode = TextureWrapMode.Clamp,
+                filterMode = FilterMode.Bilinear,
+                hideFlags = HideFlags.HideAndDontSave,
+            };
+            var px = new Color[size * size];
+            float r = radius;
+            for (int y = 0; y < size; y++)
+            {
+                for (int x = 0; x < size; x++)
+                {
+                    // 到最近圆角圆心的距离（中间区域按直边处理）
+                    float cx = Mathf.Clamp(x + 0.5f, r, size - r);
+                    float cy = Mathf.Clamp(y + 0.5f, r, size - r);
+                    float d = Mathf.Sqrt((x + 0.5f - cx) * (x + 0.5f - cx) + (y + 0.5f - cy) * (y + 0.5f - cy));
+                    float outer = Mathf.Clamp01(r - d + 0.5f);       // 形状覆盖率
+                    float inner = Mathf.Clamp01(r - 1f - d + 0.5f);  // 描边内侧
+                    Color c = border.a > 0f ? Color.Lerp(border, fill, inner) : fill;
+                    c.a *= outer;
+                    px[y * size + x] = c;
+                }
+            }
+            tex.SetPixels(px);
+            tex.Apply();
+            var st = new GUIStyle { border = new RectOffset(radius + 1, radius + 1, radius + 1, radius + 1) };
+            st.normal.background = tex;
+            return st;
         }
 
         public static bool IsOpen => _windowOpen;
@@ -240,6 +284,7 @@ namespace ChillNetease.Plugin
         public static void Toggle()
         {
             _windowOpen = !_windowOpen;
+            _menuOpen = false;
             if (_windowOpen)
             {
                 // 首帧只画 3 行，之后每帧 +4 行（见 AdvanceWarmup）：
@@ -331,14 +376,19 @@ namespace ChillNetease.Plugin
         /// <summary>OnGUI 渲染（组件调用）。</summary>
         public static void Render()
         {
+            var ev = Event.current;
+            // 只在 Repaint 画（Layout/鼠标等事件里画只是白算一遍；本面板不用 GUILayout，也不靠 IMGUI 收点击）
             if (!_windowOpen)
             {
-                WarmupGlyphs(); // 面板关着的时候把用到的中文字形提前烘焙掉
+                if (ev != null && ev.type == EventType.Repaint) WarmupGlyphs(); // 面板关着时提前烘焙中文字形
                 return;
             }
             EnsureStyles();
             HandleScrollWheel(); // IMGUI 滚轮：鼠标悬停在面板列表区时滚动列表
-            GUI.Box(WindowRect, "", (GUIStyle)GUI.skin.box);
+            if (ev == null || ev.type != EventType.Repaint) return;
+
+            _pointerValid = TryGetClientPoint(out _pointer);
+            GUI.Box(WindowRect, GUIContent.none, _panelBg);
             DrawHeader();
             switch (_view)
             {
@@ -347,7 +397,8 @@ namespace ChillNetease.Plugin
                 case View.Songs: DrawSongs(); break;
                 case View.Search: DrawSearch(); break;
             }
-            DrawToast();
+            DrawFooter();
+            DrawMenu(); // 最后画，盖在列表上面
         }
 
         /// <summary>面板打开后逐帧放宽绘制行数（每帧 +4 行，约 6 帧画满）。</summary>
@@ -381,12 +432,14 @@ namespace ChillNetease.Plugin
             EnsureStyles();
             string text = _glyphWarmupStage switch
             {
-                0 => "网易云音乐 已登录 未登录 隐藏 登出 搜索 导入 返回 自带音乐",
-                1 => "我的 收藏 漫游FM 私人推荐 歌曲列表 扫码登录 正在获取二维码",
-                _ => "加载中 获取播放地址 输入后搜索 选歌 播放 切换分组 导入的歌单可保留 首歌",
+                0 => "网易云音乐 搜索 我的 收藏 导入 漫游FM 私人推荐 歌单 导入歌单链接 切回游戏自带音乐 退出登录",
+                1 => "选择 打开 播放 返回 切换分组 删除 粘贴 输入歌名或歌手 粘贴网易云歌单链接 正在加载歌曲",
+                _ => "正在获取播放地址 正在缓冲 正在搜索 获取二维码 用网易云音乐扫码登录 关闭 还没有导入的歌单可在右上角中链接",
             };
             GUI.Label(new Rect(-6000f, -6000f, 2000f, 300f), text, _rowStyle);
             GUI.Label(new Rect(-6000f, -5700f, 2000f, 300f), text, _smallStyle);
+            GUI.Label(new Rect(-6000f, -5400f, 2000f, 300f), text, _titleStyle);
+            GUI.Label(new Rect(-6000f, -5100f, 2000f, 300f), text, _tabStyle);
             _glyphWarmupStage++;
         }
 
@@ -465,7 +518,7 @@ namespace ChillNetease.Plugin
             if (ev == null || ev.type != EventType.ScrollWheel) return;
             if (!TryGetClientPoint(out var mp)) return;
             if (!WindowRect.Contains(mp)) return;
-            if (mp.y < WindowRect.y + HeaderH) return; // 标题/按钮区不滚动
+            if (mp.y < ListTop()) return; // 标题/按钮区不滚动
 
             float dy = ev.delta.y;
             if (dy == 0f) return;
@@ -564,20 +617,10 @@ namespace ChillNetease.Plugin
             lock (_mine) return list.Count;
         }
 
-        private static int VisibleLines()
-        {
-            return (int)((WindowRect.height - HeaderH - FooterH) / LineH);
-        }
-
-        /// <summary>搜索视图结果区顶部多了搜索框+提示（HeaderH+58），可视行数更少，单独计算。</summary>
-        private static int SearchVisibleLines()
-        {
-            return Mathf.Max(1, (int)((WindowRect.height - FooterH - (HeaderH + 58f)) / LineH));
-        }
-
+        /// <summary>列表区可容纳的行数（逻辑行数：滚动/点击判定用）。</summary>
         private static int ListVisibleLines()
         {
-            return _view == View.Search ? SearchVisibleLines() : VisibleLines();
+            return Mathf.Max(1, (int)((ListBottom() - ListTop()) / LineH));
         }
 
         private static void Activate()
@@ -611,6 +654,11 @@ namespace ChillNetease.Plugin
 
         private static void GoBack()
         {
+            if (_menuOpen)
+            {
+                _menuOpen = false; // ← 先收起菜单
+                return;
+            }
             if (_view == View.Songs)
             {
                 _view = View.Playlists;
@@ -665,6 +713,7 @@ namespace ChillNetease.Plugin
             {
                 if (real < 0 || real >= list.Count) return;
                 var pl = list[real];
+                _currentPlaylistName = pl.Name;
                 LoadSongs(pl.Id);
             }
         }
@@ -678,6 +727,7 @@ namespace ChillNetease.Plugin
                 return;
             }
             _currentPlaylistId = stored.Id;
+            _currentPlaylistName = stored.Name;
             _songsLoading = false;
             _songsLoadError = null;
             lock (_songs)
@@ -1201,122 +1251,80 @@ namespace ChillNetease.Plugin
 
         private static void HandleClick(Vector2 p)
         {
-            // 点击必须落在面板内部（黑框外点击一律不响应）
+            // 菜单展开时：点菜单项执行，点其他任何地方只收起菜单（这一击不再穿透到下面的行）
+            if (_menuOpen)
+            {
+                for (int i = 0; i < MenuItems.Length; i++)
+                {
+                    if (RMenuItem(i).Contains(p))
+                    {
+                        ActivateMenuItem(i);
+                        return;
+                    }
+                }
+                _menuOpen = false; // 包括再点一次 ··· = 收起
+                return;
+            }
+
+            // 点击必须落在面板内部
             if (!WindowRect.Contains(p)) return;
 
-            // 隐藏按钮（右上角）
-            if (p.x >= WindowRect.x + WindowRect.width - 72 && p.x <= WindowRect.x + WindowRect.width - 12 &&
-                p.y >= WindowRect.y + 8 && p.y <= WindowRect.y + 34)
+            if (RClose().Contains(p))
             {
                 Toggle();
                 return;
             }
-            // 登出按钮（右上角）
-            if (p.x >= WindowRect.x + WindowRect.width - 142 && p.x <= WindowRect.x + WindowRect.width - 82 &&
-                p.y >= WindowRect.y + 8 && p.y <= WindowRect.y + 34)
-            {
-                LogoutAccount();
-                return;
-            }
 
-            // 搜索按钮（歌单视图，右上角）
-            if (_view == View.Playlists &&
-                p.x >= WindowRect.x + WindowRect.width - 212 && p.x <= WindowRect.x + WindowRect.width - 152 &&
-                p.y >= WindowRect.y + 8 && p.y <= WindowRect.y + 34)
+            if (_view == View.Playlists)
             {
-                EnterSearch();
-                return;
-            }
-
-            // 导入歌单按钮（歌单视图，右上角，搜索按钮左侧）
-            if (_view == View.Playlists &&
-                p.x >= WindowRect.x + WindowRect.width - 282 && p.x <= WindowRect.x + WindowRect.width - 222 &&
-                p.y >= WindowRect.y + 8 && p.y <= WindowRect.y + 34)
-            {
-                EnterImportLink();
-                return;
-            }
-
-            // 分组标签页（歌单视图，标题区下方）：我的 / 收藏 / 导入 + 右侧「自带音乐」一键切回
-            if (_view == View.Playlists && p.y >= WindowRect.y + 52 && p.y <= WindowRect.y + 80)
-            {
+                if (RSearch().Contains(p)) { EnterSearch(); return; }
+                if (RMore().Contains(p)) { _menuOpen = true; return; }
                 for (int i = 0; i <= (int)PlaylistGroup.Imported; i++)
                 {
-                    float tx = WindowRect.x + 8 + i * 58;
-                    if (p.x >= tx && p.x <= tx + 54)
-                    {
-                        SetGroup((PlaylistGroup)i);
-                        return;
-                    }
-                }
-                if (p.x >= WindowRect.x + WindowRect.width - 78 && p.x <= WindowRect.x + WindowRect.width - 8)
-                {
-                    if (PlaylistLink.RestoreGameMusicTag())
-                    {
-                        ShowToast("已切回游戏自带音乐");
-                    }
-                    else
-                    {
-                        ShowToast("切回自带音乐失败，请在游戏标签下拉框选择「全部」");
-                    }
-                    return;
+                    if (RTab(i).Contains(p)) { SetGroup((PlaylistGroup)i); return; }
                 }
             }
 
-            // 导入歌单行的 ✕ 删除按钮（行右侧 40px 区域，仅限可见行内）
-            if (_view == View.Playlists && _group == PlaylistGroup.Imported &&
-                p.x >= WindowRect.x + WindowRect.width - 40 && p.x <= WindowRect.x + WindowRect.width - 8)
+            if ((_view == View.Songs || _view == View.Search) && RBack().Contains(p))
             {
-                int rowD = (int)((p.y - (WindowRect.y + HeaderH)) / LineH);
-                if (rowD >= 0 && rowD < ListVisibleLines())
-                {
-                    int idxD = _scrollOffset + rowD;
-                    if (idxD > 0 && idxD - 1 < _imported.Count)
-                    {
-                        DeleteImported(_imported[idxD - 1].Id);
-                        return;
-                    }
-                }
+                GoBack();
+                return;
             }
 
-            // 搜索按钮（搜索视图，搜索框右侧）：搜索模式=立即搜索；导入模式=立即导入
-            if (_view == View.Search &&
-                p.x >= WindowRect.x + WindowRect.width - 78 && p.x <= WindowRect.x + WindowRect.width - 12 &&
-                p.y >= WindowRect.y + HeaderH + 4 && p.y <= WindowRect.y + HeaderH + 30)
+            if (_view == View.Search && RSearchBtn().Contains(p))
             {
                 if (_importingLink) DoImportLink();
                 else DoSearch();
                 return;
             }
 
-            // 标题区 → 无操作；行区 → 选中+激活；返回按钮区（右上）
-            // 注意：搜索视图的结果列表起点比普通列表低 58px（搜索框+提示条），行坐标必须按视图算
-            float rowsTop = _view == View.Search ? WindowRect.y + HeaderH + 58f : WindowRect.y + HeaderH;
+            // 列表行
+            float rowsTop = ListTop();
+            if (p.y < rowsTop || p.y >= ListBottom()) return;
             int row = (int)((p.y - rowsTop) / LineH);
-            if (row >= 0 && row < ListVisibleLines())
+            if (row < 0 || row >= ListVisibleLines()) return;
+            // 视图刚切换（如点击歌单进入歌曲列表）后的短暂窗口内忽略行点击，
+            // 防止"双击歌单"的第二击落在新视图同一位置 → 误播放那一行
+            if (Time.unscaledTime - _viewSwitchTime < 0.4f) return;
+            int idx = _scrollOffset + row;
+            if (idx >= ListCount()) return;
+
+            // 导入歌单行尾 ✕
+            if (_view == View.Playlists && _group == PlaylistGroup.Imported && idx > 0 &&
+                RDelete(RRow(row)).Contains(p) && idx - 1 < _imported.Count)
             {
-                // 视图刚切换（如点击歌单进入歌曲列表）后的短暂窗口内忽略行点击，
-                // 防止"双击歌单"的第二击落在新视图同一位置 → 误播放那一行
-                if (Time.unscaledTime - _viewSwitchTime < 0.4f) return;
-                int idx = _scrollOffset + row;
-                if (idx < ListCount())
-                {
-                    _selected = idx;
-                    if (_view == View.Search)
-                    {
-                        PlaySearchResult(); // 点哪行播哪行（不因脏状态改判为搜索）
-                    }
-                    else
-                    {
-                        Activate();
-                    }
-                }
+                DeleteImported(_imported[idx - 1].Id);
+                return;
             }
-            // 返回按钮（左上角小区域，仅 Songs / Search 视图有该按钮；歌单视图该区域是分组标签页）
-            if ((_view == View.Songs || _view == View.Search) &&
-                p.x >= WindowRect.x + 8 && p.x <= WindowRect.x + 56 && p.y >= WindowRect.y + 50 && p.y <= WindowRect.y + 76)
+
+            _selected = idx;
+            if (_view == View.Search && !_importingLink)
             {
-                GoBack();
+                PlaySearchResult(); // 点哪行播哪行（不因脏状态改判为搜索）
+            }
+            else
+            {
+                Activate();
             }
         }
 
@@ -1385,129 +1393,148 @@ namespace ChillNetease.Plugin
             _toastUntil = Time.unscaledTime + duration;
         }
 
-        // ---------------- 渲染 ----------------
+        // ---------------- 布局（绘制与点击判定共用同一套矩形，改一处两边同步） ----------------
 
-        private static void DrawHeader()
+        private static float Wx => WindowRect.x;
+        private static float Wy => WindowRect.y;
+        private static float Ww => WindowRect.width;
+        private static float Wh => WindowRect.height;
+
+        /// <summary>右上角：关闭。</summary>
+        private static Rect RClose() => new Rect(Wx + Ww - 40, Wy + 10, 28, 26);
+        /// <summary>右上角：更多菜单（仅歌单视图）。</summary>
+        private static Rect RMore() => new Rect(Wx + Ww - 76, Wy + 10, 32, 26);
+        /// <summary>右上角：搜索（仅歌单视图）。</summary>
+        private static Rect RSearch() => new Rect(Wx + Ww - 124, Wy + 10, 44, 26);
+        /// <summary>左上角返回（歌曲/搜索视图：整段"‹ 标题"都可点）。</summary>
+        private static Rect RBack() => new Rect(Wx + 10, Wy + 10, Ww - 70, 26);
+        /// <summary>分组标签页。</summary>
+        private static Rect RTab(int i) => new Rect(Wx + 12 + i * 52, Wy + 44, 48, 28);
+        /// <summary>搜索/导入输入框。</summary>
+        private static Rect RSearchBox() => new Rect(Wx + 12, Wy + 48, Ww - 24, 32);
+        /// <summary>输入框内右侧的"搜索/导入"按钮。</summary>
+        private static Rect RSearchBtn() { var b = RSearchBox(); return new Rect(b.xMax - 56, b.y, 56, b.height); }
+
+        private static readonly string[] MenuItems = { "导入歌单链接", "切回游戏自带音乐", "退出登录" };
+        private const float MenuItemH = 30f;
+        private static Rect RMenu()
         {
-            var login = Plugin.Bridge != null && Plugin.Bridge.IsLoggedIn;
-            string status = login ? "已登录" : "未登录";
-            string nick = "";
-            if (login)
-            {
-                var info = Plugin.Bridge.GetUserInfo();
-                if (info != null && info.TryGetValue("nickname", out var n)) nick = n?.ToString() ?? "";
-            }
-            _titleStyle.normal.textColor = new Color(0.97f, 0.97f, 0.97f); // 白色标题
-            GUI.Label(new Rect(WindowRect.x + 12, WindowRect.y + 8, 220, 24), "网易云音乐", _titleStyle);
+            var m = RMore();
+            float w = 164f;
+            return new Rect(m.xMax - w, m.yMax + 4, w, MenuItems.Length * MenuItemH + 8);
+        }
+        private static Rect RMenuItem(int i)
+        {
+            var r = RMenu();
+            return new Rect(r.x + 4, r.y + 4 + i * MenuItemH, r.width - 8, MenuItemH);
+        }
 
-            _smallStyle.normal.textColor = login ? new Color(0.2f, 0.8f, 0.4f) : new Color(0.9f, 0.3f, 0.3f);
-            GUI.Label(new Rect(WindowRect.x + 12, WindowRect.y + 34, 260, 18), $"{status} {nick}".Trim(), _smallStyle);
-
-            // 右上角按钮（点击走 Win32 鼠标区域，见 HandleClick）
-            var btnStyle = new GUIStyle(GUI.skin.box)
+        /// <summary>列表区顶部（各视图不同）。</summary>
+        private static float ListTop()
+        {
+            switch (_view)
             {
-                fontSize = 12,
-                alignment = TextAnchor.MiddleCenter
-            };
-            btnStyle.normal.textColor = new Color(0.9f, 0.9f, 0.9f);
-            GUI.Box(new Rect(WindowRect.x + WindowRect.width - 72, WindowRect.y + 8, 60, 26), "✕ 隐藏", btnStyle);
-            if (login)
-            {
-                GUI.Box(new Rect(WindowRect.x + WindowRect.width - 142, WindowRect.y + 8, 60, 26), "登出", btnStyle);
-            }
-            if (_view == View.Playlists)
-            {
-                GUI.Box(new Rect(WindowRect.x + WindowRect.width - 212, WindowRect.y + 8, 60, 26), "搜索", btnStyle);
-                GUI.Box(new Rect(WindowRect.x + WindowRect.width - 282, WindowRect.y + 8, 60, 26), "导入", btnStyle);
-            }
-
-            // 返回按钮（Songs / Search 视图）
-            if (_view == View.Songs || _view == View.Search)
-            {
-                var backStyle = new GUIStyle(GUI.skin.button) { fontSize = 12 };
-                if (GUI.Button(new Rect(WindowRect.x + 12, WindowRect.y + 54, 52, 24), "◀ 返回", backStyle))
-                {
-                    GoBack();
-                }
-                // 视图名
-                if (_view == View.Songs)
-                {
-                    GUI.Label(new Rect(WindowRect.x + 72, WindowRect.y + 56, 200, 20), "歌曲列表（Enter 播放）", _smallStyle);
-                }
-            }
-            else if (_view == View.Playlists)
-            {
-                // 分组标签页：我的 / 收藏 / 导入（点击或按 → 切换；GUI.Button 与 Win32 区域双保险，均为幂等操作）
-                string[] tabNames = { "我的", "收藏", "导入" };
-                for (int i = 0; i <= (int)PlaylistGroup.Imported; i++)
-                {
-                    var rect = new Rect(WindowRect.x + 8 + i * 58, WindowRect.y + 54, 54, 24);
-                    var tabStyle = _group == (PlaylistGroup)i ? _tabSelected : _tabNormal;
-                    GUI.Button(rect, tabNames[i], tabStyle);
-                }
-                _smallStyle.normal.textColor = new Color(0.6f, 0.6f, 0.6f);
-                GUI.Label(new Rect(WindowRect.x + 184, WindowRect.y + 58, 174, 20),
-                    "→ 切换分组 · 导入可保留", _smallStyle);
-                // 右侧「自带音乐」一键切回游戏原生音乐列表
-                GUI.Button(new Rect(WindowRect.x + WindowRect.width - 78, WindowRect.y + 54, 70, 24),
-                    "自带音乐", _tabNormal);
-            }
-            else
-            {
-                GUI.Label(new Rect(WindowRect.x + 72, WindowRect.y + 56, 260, 20), "扫码登录（F6 关闭）", _smallStyle);
-            }
-
-            if (MusicImporter.IsBusy && MusicImporter.Current != null)
-            {
-                var imp = MusicImporter.Current;
-                string msg = imp.State switch
-                {
-                    MusicImporter.ImportState.FetchingUrl => "获取播放地址…",
-                    MusicImporter.ImportState.Downloading => "加载中…",
-                    _ => ""
-                };
-                if (msg.Length > 0)
-                {
-                    _smallStyle.normal.textColor = new Color(0.6f, 0.6f, 0.6f);
-                    GUI.Label(new Rect(WindowRect.x + 220, WindowRect.y + 56, 210, 20), msg, _smallStyle);
-                }
+                case View.Playlists: return Wy + 82f;
+                case View.Search: return Wy + 92f;
+                default: return Wy + 50f;
             }
         }
 
-        // ---------------- 登录视图 ----------------
+        /// <summary>列表区底部（底栏上方）。</summary>
+        private static float ListBottom() => Wy + Wh - FooterH - 4f;
 
-        private static void DrawLogin()
+        private static Rect RRow(int i) => new Rect(Wx + 8, ListTop() + i * LineH, Ww - 16, LineH - 2);
+
+        // ---------------- 渲染 ----------------
+
+        private static bool Hover(Rect r) => _pointerValid && r.Contains(_pointer);
+
+        /// <summary>纯文字按钮：常态灰，悬停提亮。</summary>
+        private static void TextButton(Rect r, string text, bool active = false)
         {
-            float cx = WindowRect.x + WindowRect.width / 2f;
-            float top = WindowRect.y + HeaderH + 14f;
+            bool hot = Hover(r);
+            if (hot) GUI.Box(r, GUIContent.none, _hoverBg);
+            _iconStyle.normal.textColor = active || hot ? ColText : ColMuted;
+            GUI.Label(r, text, _iconStyle);
+        }
 
-            if (_qrTexture != null)
+        private static void Divider(float y)
+        {
+            GUI.DrawTexture(new Rect(Wx + 12, y, Ww - 24, 1), _lineTex);
+        }
+
+        private static void DrawHeader()
+        {
+            if (_view == View.Songs || _view == View.Search)
             {
-                float size = 200f;
-                GUI.DrawTexture(new Rect(cx - size / 2f, top, size, size), _qrTexture);
-                _smallStyle.normal.textColor = new Color(0.85f, 0.85f, 0.85f);
-                GUI.Label(new Rect(WindowRect.x + 30, top + size + 12, WindowRect.width - 60, 22), _qrHint, _smallStyle);
+                string title = _view == View.Songs
+                    ? (string.IsNullOrEmpty(_currentPlaylistName) ? "歌单" : _currentPlaylistName)
+                    : (_importingLink ? "导入歌单" : "搜索");
+                var back = RBack();
+                _titleStyle.normal.textColor = Hover(back) ? ColAccent : ColText;
+                GUI.Label(back, "‹  " + Truncate(title, 22), _titleStyle);
             }
             else
             {
-                _smallStyle.normal.textColor = new Color(0.85f, 0.85f, 0.85f);
-                GUI.Label(new Rect(WindowRect.x + 30, top + 30, WindowRect.width - 60, 22),
-                    string.IsNullOrEmpty(_qrHint) ? "正在获取二维码..." : _qrHint, _smallStyle);
-                if (!string.IsNullOrEmpty(_qrUrl))
+                _titleStyle.normal.textColor = ColText;
+                GUI.Label(new Rect(Wx + 16, Wy + 10, 120, 26), "网易云音乐", _titleStyle);
+                string nick = CachedNickname();
+                if (nick.Length > 0)
                 {
-                    GUI.Label(new Rect(WindowRect.x + 30, top + 56, WindowRect.width - 60, 40),
-                        Truncate(_qrUrl, 58), _smallStyle);
+                    _smallStyle.normal.textColor = ColFaint;
+                    GUI.Label(new Rect(Wx + 108, Wy + 14, Ww - 250, 20), Truncate(nick, 14), _smallStyle);
                 }
             }
 
-            _smallStyle.normal.textColor = new Color(0.6f, 0.6f, 0.6f);
-            GUI.Label(new Rect(WindowRect.x + 30, WindowRect.y + WindowRect.height - FooterH - 16,
-                WindowRect.width - 60, 20), "扫码后自动进入歌单", _smallStyle);
+            if (_view == View.Playlists)
+            {
+                TextButton(RSearch(), "搜索");
+                TextButton(RMore(), "···", _menuOpen);
+
+                for (int i = 0; i <= (int)PlaylistGroup.Imported; i++)
+                {
+                    var r = RTab(i);
+                    bool sel = _group == (PlaylistGroup)i;
+                    _tabStyle.normal.textColor = sel ? ColText : Hover(r) ? ColSub : ColMuted;
+                    GUI.Label(r, TabNames[i], _tabStyle);
+                    if (sel) GUI.DrawTexture(new Rect(r.x + 14, r.yMax - 3, r.width - 28, 2), _accentTex);
+                }
+                Divider(Wy + 76f);
+            }
+            else
+            {
+                Divider(Wy + 44f);
+            }
+            TextButton(RClose(), "✕");
+        }
+
+        private static readonly string[] TabNames = { "我的", "收藏", "导入" };
+
+        private static void DrawLogin()
+        {
+            float cx = Wx + Ww / 2f;
+            float top = Wy + 72f;
+            const float size = 196f;
+
+            if (_qrTexture != null)
+            {
+                // 白底留边，二维码在深色面板上更好扫
+                var bg = new Rect(cx - size / 2f - 10, top - 10, size + 20, size + 20);
+                GUI.Box(bg, GUIContent.none, _qrBg);
+                GUI.DrawTexture(new Rect(cx - size / 2f, top, size, size), _qrTexture);
+                _centerStyle.normal.textColor = ColSub;
+                GUI.Label(new Rect(Wx + 20, top + size + 24, Ww - 40, 22), _qrHint, _centerStyle);
+            }
+            else
+            {
+                _centerStyle.normal.textColor = ColSub;
+                GUI.Label(new Rect(Wx + 20, top + 60, Ww - 40, 22),
+                    string.IsNullOrEmpty(_qrHint) ? "正在获取二维码…" : _qrHint, _centerStyle);
+            }
         }
 
         private static void DrawPlaylists()
         {
-            float top = WindowRect.y + HeaderH;
             int visible = RenderLines();
             if (_group == PlaylistGroup.Imported)
             {
@@ -1515,20 +1542,29 @@ namespace ChillNetease.Plugin
                 for (int i = 0; i < visible; i++)
                 {
                     int logical = _scrollOffset + i;
-                    var rect = new Rect(WindowRect.x + 8, top + i * LineH, WindowRect.width - 16, LineH - 3);
+                    var rect = RRow(i);
                     if (logical == 0)
                     {
-                        DrawRow(rect, logical, "★ 漫游FM  [私人FM推荐]", true);
+                        DrawRow(rect, logical, "漫游FM", "私人推荐", true);
                         continue;
                     }
                     int idx = logical - 1;
                     if (idx >= _imported.Count) break;
                     var stored = _imported[idx];
-                    DrawRow(rect, logical, $"{stored.Name}  [{stored.SongCount}首]", true);
-                    // 行尾删除按钮
-                    var delStyle = _smallStyle;
-                    delStyle.normal.textColor = _selected == logical ? new Color(1f, 0.7f, 0.6f) : new Color(0.75f, 0.45f, 0.4f);
-                    GUI.Label(new Rect(rect.x + rect.width - 24, rect.y + 3, 22, 20), "✕", delStyle);
+                    // 删除键只在选中/悬停的行上出现，平时不打扰
+                    bool showDel = _selected == logical || Hover(rect);
+                    DrawRow(rect, logical, stored.Name, showDel ? null : stored.SongCount.ToString(), true);
+                    if (showDel)
+                    {
+                        var del = RDelete(rect);
+                        _metaStyle.normal.textColor = Hover(del) ? ColDanger : ColMuted;
+                        GUI.Label(del, "✕", _metaStyle);
+                    }
+                }
+                if (_imported.Count == 0 && visible > 1)
+                {
+                    _smallStyle.normal.textColor = ColFaint;
+                    GUI.Label(new Rect(Wx + 20, RRow(1).y + 6, Ww - 40, 20), "还没有导入的歌单，可在右上角 ··· 中导入链接", _smallStyle);
                 }
                 return;
             }
@@ -1539,63 +1575,56 @@ namespace ChillNetease.Plugin
                 for (int i = 0; i < visible; i++)
                 {
                     int logical = _scrollOffset + i;
-                    var rect = new Rect(WindowRect.x + 8, top + i * LineH, WindowRect.width - 16, LineH - 3);
+                    var rect = RRow(i);
                     if (logical == 0)
                     {
                         // 置顶固定项：漫游FM（个人 FM 推荐）
-                        DrawRow(rect, logical, "★ 漫游FM  [私人FM推荐]", true);
+                        DrawRow(rect, logical, "漫游FM", "私人推荐", true);
                         continue;
                     }
                     int idx = logical - 1;
                     if (idx >= list.Count) break;
                     var pl = list[idx];
-                    DrawRow(rect, logical, $"{pl.Name}  [{pl.SongCount}首]", pl.CoverUrl != null);
+                    DrawRow(rect, logical, pl.Name, pl.SongCount.ToString(), pl.CoverUrl != null);
                 }
             }
         }
 
+        /// <summary>导入歌单行尾的删除热区。</summary>
+        private static Rect RDelete(Rect row) => new Rect(row.xMax - 34, row.y, 30, row.height);
+
         private static void DrawSearch()
         {
-            // 搜索框（右侧留出"搜索"按钮）
-            var boxStyle = new GUIStyle(GUI.skin.box)
+            var box = RSearchBox();
+            GUI.Box(box, GUIContent.none, _inputBg);
+            bool empty = _searchQuery.Length == 0;
+            string caret = Time.frameCount % 60 < 30 ? "▏" : " ";
+            var textRect = new Rect(box.x + 10, box.y, box.width - 72, box.height);
+            if (empty)
             {
-                fontSize = 13,
-                alignment = TextAnchor.MiddleLeft,
-                padding = new RectOffset(8, 4, 0, 0)
-            };
-            boxStyle.normal.textColor = new Color(0.95f, 0.95f, 0.95f);
-            float boxX = WindowRect.x + 12;
-            float boxW = WindowRect.width - 24 - 72; // 右侧 72px 留给按钮
-            string qDisplay = _searchQuery + (Time.frameCount % 60 < 30 ? "▏" : "");
-            GUI.Box(new Rect(boxX, WindowRect.y + HeaderH + 4, boxW, 26), qDisplay, boxStyle);
-
-            // 搜索按钮（点击立即搜索；Enter 也智能触发，双保险）
-            var btnStyle = new GUIStyle(GUI.skin.button) { fontSize = 13, alignment = TextAnchor.MiddleCenter };
-            btnStyle.normal.textColor = new Color(0.95f, 0.9f, 0.8f);
-            if (GUI.Button(new Rect(boxX + boxW + 6, WindowRect.y + HeaderH + 4, 66, 26), _importingLink ? "导入" : "搜索", btnStyle))
-            {
-                if (_importingLink) DoImportLink();
-                else DoSearch();
+                _inputStyle.normal.textColor = ColFaint;
+                GUI.Label(textRect, caret + (_importingLink ? "粘贴网易云歌单链接" : "输入歌名或歌手"), _inputStyle);
             }
+            else
+            {
+                _inputStyle.normal.textColor = ColText;
+                GUI.Label(textRect, TruncateLeft(_searchQuery, 20) + caret, _inputStyle);
+            }
+            var btn = RSearchBtn();
+            _iconStyle.normal.textColor = Hover(btn) ? ColText : ColAccent;
+            GUI.Label(btn, _importingLink ? "导入" : "搜索", _iconStyle);
 
-            _smallStyle.normal.textColor = new Color(0.6f, 0.6f, 0.6f);
-            GUI.Label(new Rect(WindowRect.x + 12, WindowRect.y + HeaderH + 36, WindowRect.width - 24, 18),
-                _importingLink
-                    ? "粘贴网易云歌单链接后 Enter 导入 · ← 返回"
-                    : "输入后 Enter 搜索 · ↑↓ 选歌 Enter 播放 · ← 返回", _smallStyle);
-
-            // 结果列表
-            float top = WindowRect.y + HeaderH + 58;
+            float top = ListTop();
             if (_searchLoading)
             {
-                _smallStyle.normal.textColor = Color.gray;
-                GUI.Label(new Rect(WindowRect.x + 12, top, 300, 20), "搜索中…", _smallStyle);
+                _smallStyle.normal.textColor = ColSub;
+                GUI.Label(new Rect(Wx + 20, top + 6, Ww - 40, 20), "正在搜索…", _smallStyle);
                 return;
             }
             if (_searchError != null)
             {
-                _smallStyle.normal.textColor = new Color(0.9f, 0.3f, 0.3f);
-                GUI.Label(new Rect(WindowRect.x + 12, top, 400, 20), _searchError, _smallStyle);
+                _smallStyle.normal.textColor = ColDanger;
+                GUI.Label(new Rect(Wx + 20, top + 6, Ww - 40, 20), _searchError, _smallStyle);
                 return;
             }
             int visible = RenderLines();
@@ -1604,57 +1633,171 @@ namespace ChillNetease.Plugin
                 int idx = _scrollOffset + i;
                 if (idx >= _searchResults.Count) break;
                 var s = _searchResults[idx];
-                var rect = new Rect(WindowRect.x + 8, top + i * LineH, WindowRect.width - 16, LineH - 3);
-                DrawRow(rect, idx, $"{s.Name}  -  {s.ArtistName}", true);
+                DrawRow(RRow(i), idx, $"{s.Name}  ·  {s.ArtistName}", null, true);
             }
         }
 
         private static void DrawSongs()
         {
+            float top = ListTop();
             if (_songsLoading)
             {
-                _smallStyle.normal.textColor = Color.gray;
-                GUI.Label(new Rect(WindowRect.x + 12, WindowRect.y + HeaderH + 8, 300, 20), "加载歌曲中…", _smallStyle);
+                _smallStyle.normal.textColor = ColSub;
+                GUI.Label(new Rect(Wx + 20, top + 6, Ww - 40, 20), "正在加载歌曲…", _smallStyle);
                 return;
             }
             if (_songsLoadError != null)
             {
-                _smallStyle.normal.textColor = new Color(0.9f, 0.3f, 0.3f);
-                GUI.Label(new Rect(WindowRect.x + 12, WindowRect.y + HeaderH + 8, 400, 20), "加载失败: " + _songsLoadError, _smallStyle);
+                _smallStyle.normal.textColor = ColDanger;
+                GUI.Label(new Rect(Wx + 20, top + 6, Ww - 40, 20), "加载失败：" + _songsLoadError, _smallStyle);
                 return;
             }
             lock (_songs)
             {
-                float top = WindowRect.y + HeaderH;
                 int visible = RenderLines();
                 for (int i = 0; i < visible; i++)
                 {
                     int idx = _scrollOffset + i;
                     if (idx >= _songs.Count) break;
                     var s = _songs[idx];
-                    var rect = new Rect(WindowRect.x + 8, top + i * LineH, WindowRect.width - 16, LineH - 3);
                     bool liked = _likedIds.Contains(s.Id);
-                    string label = $"{s.Name}  -  {s.ArtistName}" + (liked ? "  ♥" : "");
-                    DrawRow(rect, idx, label, true);
+                    DrawRow(RRow(i), idx, $"{s.Name}  ·  {s.ArtistName}", liked ? "♥" : null, true);
                 }
             }
         }
 
-        private static void DrawRow(Rect rect, int idx, string label, bool enabled)
+        /// <summary>
+        /// 列表行：扁平无边框。悬停轻微提亮；选中 = 浅底 + 左侧琥珀色细条。meta 为右侧灰色小字（可空）。
+        /// </summary>
+        private static void DrawRow(Rect rect, int idx, string label, string meta, bool enabled)
         {
-            var style = idx == _selected ? _selectedStyle : _rowStyle;
-            style.normal.textColor = idx == _selected
-                ? new Color(1f, 0.85f, 0.2f)
-                : enabled ? new Color(0.9f, 0.9f, 0.9f) : new Color(0.55f, 0.55f, 0.55f);
-            string prefix = idx == _selected ? "▶ " : "  ";
-            GUI.Box(rect, prefix + Truncate(label, 48), style);
+            bool sel = idx == _selected;
+            if (sel)
+            {
+                GUI.Box(rect, GUIContent.none, _selectedBg);
+                GUI.DrawTexture(new Rect(rect.x + 2, rect.y + 7, 2, rect.height - 14), _accentTex);
+            }
+            else if (Hover(rect))
+            {
+                GUI.Box(rect, GUIContent.none, _hoverBg);
+            }
+
+            float metaW = string.IsNullOrEmpty(meta) ? 0f : 64f;
+            _rowStyle.normal.textColor = sel ? ColText : enabled ? ColSub : ColFaint;
+            GUI.Label(new Rect(rect.x + 12, rect.y, rect.width - 20 - metaW, rect.height), label ?? "", _rowStyle);
+            if (metaW > 0f)
+            {
+                _metaStyle.normal.textColor = sel ? ColSub : ColFaint;
+                GUI.Label(new Rect(rect.xMax - metaW - 10, rect.y, metaW, rect.height), meta, _metaStyle);
+            }
         }
 
-        private static void DrawToast()
+        /// <summary>
+        /// 底栏：提示 / 加载状态 / toast 共用一行，优先级 toast &gt; 加载状态 &gt; 操作提示。
+        /// </summary>
+        private static void DrawFooter()
         {
-            if (_toast.Length == 0 || Time.unscaledTime > _toastUntil) return;
-            _toastStyle.normal.textColor = new Color(0.5f, 0.9f, 0.6f);
-            GUI.Label(new Rect(WindowRect.x + 12, WindowRect.y + WindowRect.height - 24, 420, 20), _toast, _toastStyle);
+            var r = new Rect(Wx + 16, Wy + Wh - FooterH, Ww - 32, FooterH - 4);
+            string text;
+            Color color;
+            if (_toast.Length > 0 && Time.unscaledTime <= _toastUntil)
+            {
+                text = _toast;
+                color = ColText;
+            }
+            else if (MusicImporter.Current != null &&
+                     (MusicImporter.Current.State == MusicImporter.ImportState.FetchingUrl ||
+                      MusicImporter.Current.State == MusicImporter.ImportState.Downloading))
+            {
+                var imp = MusicImporter.Current;
+                string what = imp.State == MusicImporter.ImportState.FetchingUrl ? "正在获取播放地址" : "正在缓冲";
+                text = $"{what}：{Truncate(imp.Song?.Name ?? "", 20)}";
+                color = ColAccent;
+            }
+            else
+            {
+                text = FooterHint();
+                color = ColFaint;
+            }
+            Divider(r.y - 4);
+            _smallStyle.normal.textColor = color;
+            GUI.Label(r, text, _smallStyle);
+        }
+
+        private static string FooterHint()
+        {
+            switch (_view)
+            {
+                case View.Login: return "用网易云音乐 App 扫码登录 · F6 关闭";
+                case View.Songs: return "↑↓ 选择 · Enter 播放 · ← 返回";
+                case View.Search:
+                    return _importingLink
+                        ? "Ctrl+V 粘贴链接 · Enter 导入 · ← 返回"
+                        : "Ctrl+V 粘贴 · Enter 搜索/播放 · ← 返回";
+                default:
+                    return _group == PlaylistGroup.Imported
+                        ? "Enter 打开 · Delete 删除 · → 切换分组"
+                        : "↑↓ 选择 · Enter 打开 · → 切换分组";
+            }
+        }
+
+        private static void DrawMenu()
+        {
+            if (!_menuOpen || _view != View.Playlists) return;
+            GUI.Box(RMenu(), GUIContent.none, _menuBg);
+            for (int i = 0; i < MenuItems.Length; i++)
+            {
+                var r = RMenuItem(i);
+                bool hot = Hover(r);
+                if (hot) GUI.Box(r, GUIContent.none, _hoverBg);
+                bool danger = i == MenuItems.Length - 1;
+                _rowStyle.normal.textColor = danger ? (hot ? ColDanger : ColMuted) : (hot ? ColText : ColSub);
+                GUI.Label(new Rect(r.x + 10, r.y, r.width - 14, r.height), MenuItems[i], _rowStyle);
+            }
+        }
+
+        private static void ActivateMenuItem(int i)
+        {
+            _menuOpen = false;
+            switch (i)
+            {
+                case 0:
+                    EnterImportLink();
+                    break;
+                case 1:
+                    ShowToast(PlaylistLink.RestoreGameMusicTag()
+                        ? "已切回游戏自带音乐"
+                        : "切回失败，请在游戏标签下拉框选择「全部」");
+                    break;
+                case 2:
+                    LogoutAccount();
+                    break;
+            }
+        }
+
+        /// <summary>昵称缓存：GetUserInfo 是 P/Invoke + JSON 反序列化，不能每次 OnGUI 都调。</summary>
+        private static string CachedNickname()
+        {
+            if (Time.unscaledTime < _nickRefreshAt) return _nickCache;
+            _nickRefreshAt = Time.unscaledTime + 3f;
+            _nickCache = "";
+            try
+            {
+                if (Plugin.Bridge != null && Plugin.Bridge.IsLoggedIn)
+                {
+                    var info = Plugin.Bridge.GetUserInfo();
+                    if (info != null && info.TryGetValue("nickname", out var n)) _nickCache = n?.ToString() ?? "";
+                }
+            }
+            catch { }
+            return _nickCache;
+        }
+
+        /// <summary>保留末尾（输入框里光标在末尾，超长时显示最后几个字）。</summary>
+        private static string TruncateLeft(string s, int max)
+        {
+            if (string.IsNullOrEmpty(s) || s.Length <= max) return s;
+            return "…" + s.Substring(s.Length - max);
         }
 
         private static string Truncate(string s, int max)

@@ -31,6 +31,10 @@ namespace ChillNetease.Plugin
             public GameAudioInfo Audio;
             public bool IsTrial;
             public DateTime StartedAtUtc = DateTime.UtcNow;
+            /// <summary>拿到播放地址的时刻（耗时日志用）。</summary>
+            public DateTime UrlReadyAtUtc;
+            /// <summary>预取（当前歌播放时提前加载下一首）：加载完只填回 Clip，不触发播放。</summary>
+            public bool IsPrefetch;
 
             /// <summary>按需加载模式：非空时加载完成把 AudioClip 填回该曲目对象（歌单注入用）。</summary>
             public GameAudioInfo TargetAudio;
@@ -92,10 +96,12 @@ namespace ChillNetease.Plugin
                     return;
                 }
                 IsTrial = url.IsTrial;
+                UrlReadyAtUtc = DateTime.UtcNow;
                 // 网易云返回 http:// 明文 URL，本游戏构建禁止非安全 HTTP → 统一升级为 https（CDN 双协议支持）
                 Url = url.Url.Replace("http://", "https://");
                 State = ImportState.Downloading;
-                Plugin.LogInfo($"[Netease] 已获取播放地址: {Song.Name} [{url.Type ?? "mp3"}] {(url.IsTrial ? "（试听）" : "")}");
+                Plugin.LogInfo($"[Netease] 已获取播放地址: {Song.Name} [{url.Type ?? "mp3"}] {(url.IsTrial ? "（试听）" : "")}" +
+                    $"（取地址耗时 {Ms(StartedAtUtc, UrlReadyAtUtc)}ms）");
             }
 
             /// <summary>主线程创建流式下载（必须在主线程调用一次）。</summary>
@@ -145,6 +151,7 @@ namespace ChillNetease.Plugin
                     Plugin.LogWarn("[Netease] 导入失败: " + Error);
                     return;
                 }
+                // 整首下载完成 → 解码为 AudioClip（游戏播放器需要准确时长，不能用边下边播的流式 Clip）
                 Clip = DownloadHandlerAudioClip.GetContent(Request);
                 Request.Dispose();
                 Request = null;
@@ -156,14 +163,108 @@ namespace ChillNetease.Plugin
                 }
                 else
                 {
-                    Plugin.LogInfo($"[Netease] 音频加载完成: {Song.Name}（{Clip.length:0}s）");
+                    Plugin.LogInfo($"[Netease] 音频加载完成（整首）: {Song.Name}（{Clip.length:0}s，" +
+                        $"总耗时 {Ms(StartedAtUtc, DateTime.UtcNow)}ms）");
                 }
             }
+
 
             public void Dispose()
             {
                 try { Request?.Dispose(); } catch { }
                 try { if (Clip != null) UnityEngine.Object.Destroy(Clip); } catch { }
+            }
+        }
+
+        private static long Ms(DateTime from, DateTime to)
+            => from == default ? -1 : (long)(to - from).TotalMilliseconds;
+
+        // ---------------- 预取下一首 ----------------
+
+        /// <summary>预取槽（与 Current 独立：当前歌播放时后台把下一首下好）。</summary>
+        private static PendingImport _prefetch;
+
+        /// <summary>
+        /// 预取一首歌到 <paramref name="target"/>（已加载/正在加载/正在预取同一首时忽略）。
+        /// 有正在进行的点播时不预取，避免和它抢带宽。
+        /// </summary>
+        public static void Prefetch(GameAudioInfo target, SongInfo song)
+        {
+            if (target == null || song == null || target.AudioClip != null) return;
+            if (Plugin.Bridge == null || !Plugin.Bridge.IsLoggedIn) return;
+            // 有点播还在取地址/下载 → 不抢带宽（Ready 状态 = 刚加载完正在回调开播，此时正好预取）
+            if (Current != null && Current.State != ImportState.Ready) return;
+            if (_prefetch != null)
+            {
+                if (ReferenceEquals(_prefetch.TargetAudio, target)) return;
+                _prefetch.Dispose();
+                _prefetch = null;
+            }
+            _prefetch = new PendingImport { Song = song, TargetAudio = target, IsPrefetch = true };
+            _prefetch.StartFetchUrl(Plugin.Bridge, NeteaseBridge.QualityToString(AudioQuality.ExHigh));
+            Plugin.LogInfo($"[Netease] 开始预取下一首: {song.Name}");
+        }
+
+        /// <summary>推进预取槽（与 Current 同一套状态机）。</summary>
+        private static void PumpPrefetch()
+        {
+            var p = _prefetch;
+            if (p == null) return;
+            switch (p.State)
+            {
+                case ImportState.FetchingUrl:
+                    p.PumpFetchUrl();
+                    break;
+                case ImportState.Downloading:
+                    if (p.Request == null) p.StartDownload();
+                    else p.PumpDownload();
+                    break;
+                case ImportState.Ready:
+                    try { FinishImport(p); }
+                    finally { if (ReferenceEquals(_prefetch, p)) _prefetch = null; }
+                    break;
+                case ImportState.Failed:
+                    // 预取失败不打扰玩家：真正播到它时会按需重新加载
+                    Plugin.LogWarn($"[Netease] 预取失败（忽略，播到时再加载）: {p.Song?.Name}: {p.Error}");
+                    p.Dispose();
+                    _prefetch = null;
+                    break;
+            }
+        }
+
+        // ---------------- 已加载 Clip 的内存回收 ----------------
+
+        /// <summary>同时留在内存里的网易云 Clip 上限（当前 + 下一首 + 刚播过的几首，便于"上一首"秒切）。</summary>
+        private const int MaxLoadedClips = 4;
+
+        /// <summary>已加载 Clip 的曲目，按最近使用排序（尾部最新）。每首 320k 歌约 10MB。</summary>
+        private static readonly System.Collections.Generic.List<GameAudioInfo> _loaded =
+            new System.Collections.Generic.List<GameAudioInfo>();
+
+        /// <summary>
+        /// 标记"最近使用"，超出上限时释放最久没用的 Clip（曲目对象保留，下次播到时按需重新加载）。
+        /// 播放入口每次放行已加载的歌也要调一次，保证正在播的那首永远是最新的、不会被回收。
+        /// </summary>
+        public static void RememberLoaded(GameAudioInfo audio)
+        {
+            if (audio == null) return;
+            _loaded.Remove(audio);
+            _loaded.Add(audio);
+            while (_loaded.Count > MaxLoadedClips)
+            {
+                var old = _loaded[0];
+                _loaded.RemoveAt(0);
+                if (_prefetch != null && ReferenceEquals(_prefetch.TargetAudio, old)) continue;
+                try
+                {
+                    var clip = old.AudioClip;
+                    old.AudioClip = null;
+                    if (clip != null) UnityEngine.Object.Destroy(clip);
+                }
+                catch (Exception ex)
+                {
+                    Plugin.LogWarn("[Netease] 释放旧音频失败（可忽略）: " + ex.Message);
+                }
             }
         }
 
@@ -209,6 +310,23 @@ namespace ChillNetease.Plugin
                 Current = null;
             }
 
+            if (_prefetch != null)
+            {
+                if (ReferenceEquals(_prefetch.TargetAudio, target))
+                {
+                    // 要播的正是预取中的那首 → 直接接管预取进度（已下载的部分不浪费）
+                    Current = _prefetch;
+                    Current.IsPrefetch = false;
+                    Current.OnReady = onReady;
+                    _prefetch = null;
+                    Plugin.LogInfo($"[Netease] 接管预取中的下载: {song.Name}");
+                    return;
+                }
+                // 跳到别的歌了 → 取消预取，把带宽让给这次点播
+                _prefetch.Dispose();
+                _prefetch = null;
+            }
+
             Current = new PendingImport { Song = song, TargetAudio = target, OnReady = onReady };
             Current.StartFetchUrl(Plugin.Bridge, NeteaseBridge.QualityToString(AudioQuality.ExHigh));
             Plugin.LogInfo($"[Netease] 开始按需加载: {song.Name} - {song.ArtistName}");
@@ -217,6 +335,7 @@ namespace ChillNetease.Plugin
         /// <summary>每帧推进（由 Harmony Tick 调用，主线程）。</summary>
         public static void Pump()
         {
+            PumpPrefetch();
             var imp = Current;
             if (imp == null) return;
 
@@ -270,7 +389,18 @@ namespace ChillNetease.Plugin
                         return;
                     }
                     imp.TargetAudio.AudioClip = imp.Clip;
-                    Plugin.LogInfo($"[Netease] ✅ 已加载并继续播放: {imp.Song.Name}（{imp.Clip.length:0}s）");
+                    if (imp.IsPrefetch)
+                    {
+                        // 预取：只把 Clip 挂上去，等真正播到它时补丁会直接放行，零等待
+                        RememberLoaded(imp.TargetAudio);
+                        Plugin.LogInfo($"[Netease] 已预取下一首: {imp.Song.Name}（{imp.Clip.length:0}s，" +
+                            $"耗时 {Ms(imp.StartedAtUtc, DateTime.UtcNow)}ms）");
+                        imp.State = ImportState.Ready;
+                        return;
+                    }
+                    Plugin.LogInfo($"[Netease] ✅ 已加载并继续播放: {imp.Song.Name}（{imp.Clip.length:0}s，" +
+                        $"点击到可播共 {Ms(imp.StartedAtUtc, DateTime.UtcNow)}ms）");
+                    RememberLoaded(imp.TargetAudio);
                     imp.OnReady?.Invoke();
                     imp.State = ImportState.Ready;
                     return;
@@ -335,7 +465,7 @@ namespace ChillNetease.Plugin
             }
             finally
             {
-                Current = null; // 释放单飞槽位
+                if (ReferenceEquals(Current, imp)) Current = null; // 释放单飞槽位（预取完成时不能误清正在进行的点播）
                 if (imp.State == ImportState.Failed)
                 {
                     Plugin.LogWarn($"[Netease] 导入失败: {imp.Error}");

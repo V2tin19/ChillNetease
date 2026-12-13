@@ -306,9 +306,11 @@ namespace ChillNetease.Plugin
             {
                 var field = Traverse.Create(__instance).Field("_audioTagForSave");
                 var savedTag = field.GetValue<AudioTag>();
-                if (savedTag == PlaylistLink.NeteaseTag)
+                // 位标志：33（原创|网易云）这类组合值也含 32，同样不能进存档 → 剥掉网易云位
+                if (((int)savedTag & (int)PlaylistLink.NeteaseTag) != 0)
                 {
-                    field.SetValue(PlaylistLink.SafeTagForSave);
+                    var native = (AudioTag)((int)savedTag & ~(int)PlaylistLink.NeteaseTag);
+                    field.SetValue(native != 0 ? native : PlaylistLink.SafeTagForSave);
                 }
             }
             catch (Exception ex)
