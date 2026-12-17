@@ -14,6 +14,25 @@ namespace ChillNetease.Plugin
     {
         private const string DllName = "ChillNetease";
         private bool _initialized;
+        [DllImport(DllName, CallingConvention=CallingConvention.Cdecl)]
+        private static extern IntPtr NeteaseGetLikeList();
+        [DllImport(DllName, CallingConvention=CallingConvention.Cdecl)]
+        private static extern int NeteaseAddToPlaylist(long uid, long pid, long song);
+        public int AddToPlaylist(long uid,long pid,long song) => NeteaseAddToPlaylist(uid,pid,song);
+        public long[] GetHeartIds()
+        {
+            string json=TakeString(NeteaseGetLikeList());
+            return string.IsNullOrEmpty(json) ? null : JsonConvert.DeserializeObject<long[]>(json);
+        }
+
+        [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+        private static extern IntPtr NeteaseGetDailySongs();
+
+        public List<SongInfo> GetDailySongs()
+        {
+            var json = TakeString(NeteaseGetDailySongs());
+            return string.IsNullOrEmpty(json) ? null : JsonConvert.DeserializeObject<List<SongInfo>>(json);
+        }
 
         // ---- P/Invoke（与 ChillNetease.h 导出一致）----
         [DllImport(DllName, CallingConvention = CallingConvention.Cdecl, CharSet = CharSet.Ansi)]

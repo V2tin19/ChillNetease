@@ -14,7 +14,7 @@ namespace ChillNetease.Plugin
     /// 不依赖作者的 Flutter/OneJS 组件——与游戏同帧渲染，无卡顿、样式自绘。
     /// Tick() 由 Harmony 挂钩 RoomGameManager.Update 每帧驱动；Render() 由组件的 OnGUI 调用。
     /// </summary>
-    public static class NeteaseUi
+    public static partial class NeteaseUi
     {
         private enum View { Login, Playlists, Songs, Search }
 
@@ -270,15 +270,20 @@ namespace ChillNetease.Plugin
         public static bool IsOpen => _windowOpen;
 
         /// <summary>
-        /// 鼠标是否落在面板矩形内（面板未打开时恒为 false）。
-        /// 供输入拦截（InputBlockPatches）判定"这一击是否该被面板吃掉"——
-        /// 复用面板自己的坐标换算，保证"画出来的位置"和"拦截的位置"永远一致。
+        /// 弹窗打开时释放插件的输入遮挡层。
         /// </summary>
+        internal static void HideForExit()
+        {
+            choices = null;
+            favUntil = 0;
+            hovering = false;
+            PanelBlocker.Sync(false, default);
+        }
+
         public static bool IsPointerOverPanel()
         {
-            if (!_windowOpen) return false;
             if (!TryGetClientPoint(out var p)) return false;
-            return WindowRect.Contains(p);
+            return !ExitOverlayGuard.Hidden && ((_windowOpen && WindowRect.Contains(p)) || (HeartVisible && FavArea.Contains(p)));
         }
 
         public static void Toggle()
@@ -345,6 +350,7 @@ namespace ChillNetease.Plugin
         {
             // 先消费后台线程排进来的动作（Unity API 只能在主线程调用）
             DrainMainQueue();
+            DailyTick();
 
             // 面板位置：屏幕最上方、水平居中
             WindowRect.x = (Screen.width - WindowRect.width) / 2f;
@@ -353,8 +359,10 @@ namespace ChillNetease.Plugin
             // 输入遮挡层：Ensure 幂等（首次 Tick 创建），Sync 每帧跟随面板矩形。
             // 必须在 WindowRect 更新之后同步，保证「画在哪就挡在哪」。
             PanelBlocker.Ensure();
-            PanelBlocker.Sync(_windowOpen, WindowRect);
-            if (_windowOpen) PanelBlocker.Diagnose();
+            TickFavorites();
+            bool overHeart=HeartVisible && TryGetClientPoint(out var hp) && FavArea.Contains(hp) && !(_windowOpen && WindowRect.Contains(hp));
+            PanelBlocker.Sync(!ExitOverlayGuard.Hidden && (_windowOpen || HeartVisible), _windowOpen && !overHeart ? WindowRect : FavArea);
+            if (_windowOpen && !ExitOverlayGuard.Hidden) PanelBlocker.Diagnose();
 
             AdvanceWarmup();
             MusicImporter.Pump();
@@ -370,7 +378,8 @@ namespace ChillNetease.Plugin
                 ShowToast("无法播放: " + Truncate(MusicImporter.LastFailure, 42));
                 MusicImporter.LastFailure = null;
             }
-            HandleInput();
+            if (ExitOverlayGuard.Hidden) _lmbDown = Key(VK_LBUTTON);
+            else HandleInput();
         }
 
         /// <summary>OnGUI 渲染（组件调用）。</summary>
@@ -500,7 +509,7 @@ namespace ChillNetease.Plugin
             {
                 if (TryGetClientPoint(out var p))
                 {
-                    HandleClick(p);
+                    if (!HeartVisible || !FavArea.Contains(p) || WindowRect.Contains(p)) HandleClick(p);
                 }
             }
             _lmbDown = lmb;
@@ -602,7 +611,7 @@ namespace ChillNetease.Plugin
         {
             if (_view == View.Playlists)
             {
-                return GroupListCount() + 1; // +1 = 置顶固定项"漫游FM"
+                return GroupListCount() + (_group == PlaylistGroup.Mine ? 2 : 1);
             }
             if (_view == View.Songs) return _songs.Count;
             if (_view == View.Search) return _searchResults.Count;
@@ -701,7 +710,15 @@ namespace ChillNetease.Plugin
                 StartFM(); // 置顶固定项：漫游FM
                 return;
             }
-            int real = _selected - 1; // 逻辑行 0 是 FM，歌单从行 1 起
+            if (_group == PlaylistGroup.Mine && _selected == 1)
+            {
+                DailyTick(true);
+                if (dailyUser <= 0) { ShowToast("请先登录网易云"); return; }
+                DisplayDaily();
+                ShowToast("正在刷新每日推荐…");
+                return;
+            }
+            int real = _selected - (_group == PlaylistGroup.Mine ? 2 : 1);
             if (_group == PlaylistGroup.Imported)
             {
                 if (real < 0 || real >= _imported.Count) return;
@@ -1236,6 +1253,8 @@ namespace ChillNetease.Plugin
             }
             catch { ShowToast("退出失败"); }
 
+            ClearDaily();
+            Plugin.OwnUserId = 0;
             // 清空本地数据
             _mine.Clear();
             _collected.Clear();
@@ -1346,28 +1365,24 @@ namespace ChillNetease.Plugin
                 try
                 {
                     var songs = Plugin.Bridge?.GetPlaylistSongs(playlistId, true);
-                    lock (_songs)
+                    RunOnMain(() =>
                     {
+                        if (_view != View.Songs || _currentPlaylistId != playlistId) return;
                         _songs.Clear();
                         if (songs != null) _songs.AddRange(songs);
-                    }
-                    _songsLoading = false;
-                    // 预加载收藏状态
-                    try
-                    {
-                        var likes = Plugin.Bridge?.GetLikeSongs(true);
-                        if (likes != null)
-                        {
-                            lock (_likedIds) { _likedIds.Clear(); foreach (var s in likes) _likedIds.Add(s.Id); }
-                        }
-                    }
-                    catch { }
-                    Plugin.LogInfo($"[Netease] 歌单歌曲加载完成: {_songs.Count} 首");
+                        _songsLoading = false;
+                    });
+                    // 红心状态由 TickFavorites 按账号统一加载
+                    Plugin.LogInfo($"[Netease] 歌单歌曲加载完成: {songs?.Count ?? 0} 首");
                 }
                 catch (Exception ex)
                 {
-                    _songsLoading = false;
-                    _songsLoadError = ex.Message;
+                    RunOnMain(() =>
+                    {
+                        if (_view != View.Songs || _currentPlaylistId != playlistId) return;
+                        _songsLoading = false;
+                        _songsLoadError = ex.Message;
+                    });
                     Plugin.LogWarn("[Netease] 歌单歌曲加载失败: " + ex.Message);
                 }
             });
@@ -1582,7 +1597,12 @@ namespace ChillNetease.Plugin
                         DrawRow(rect, logical, "漫游FM", "私人推荐", true);
                         continue;
                     }
-                    int idx = logical - 1;
+                    if (_group == PlaylistGroup.Mine && logical == 1)
+                    {
+                        DrawRow(rect, logical, "每日推荐", dailyTask != null ? "更新中" : "点击刷新", true);
+                        continue;
+                    }
+                    int idx = logical - (_group == PlaylistGroup.Mine ? 2 : 1);
                     if (idx >= list.Count) break;
                     var pl = list[idx];
                     DrawRow(rect, logical, pl.Name, pl.SongCount.ToString(), pl.CoverUrl != null);
@@ -1855,6 +1875,9 @@ namespace ChillNetease.Plugin
 
         private void OnGUI()
         {
+            if (ExitOverlayGuard.Hidden) return;
+            LyricOverlay.Draw();
+            NeteaseUi.DrawFavorites();
             NeteaseUi.Render();
         }
 
