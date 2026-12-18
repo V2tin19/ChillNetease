@@ -14,7 +14,7 @@ namespace ChillNetease.Plugin
     /// 不依赖作者的 Flutter/OneJS 组件——与游戏同帧渲染，无卡顿、样式自绘。
     /// Tick() 由 Harmony 挂钩 RoomGameManager.Update 每帧驱动；Render() 由组件的 OnGUI 调用。
     /// </summary>
-    public static class NeteaseUi
+    public static partial class NeteaseUi
     {
         private enum View { Login, Playlists, Songs, Search }
 
@@ -30,6 +30,7 @@ namespace ChillNetease.Plugin
         private const int VK_RIGHT = 0x27;
         private const int VK_DELETE = 0x2E;
         private const int VK_LBUTTON = 0x01;
+        private const int VK_RBUTTON = 0x02;
 
         [DllImport("user32.dll")] private static extern short GetAsyncKeyState(int vKey);
         [DllImport("user32.dll")] private static extern bool GetCursorPos(out POINT pt);
@@ -85,7 +86,7 @@ namespace ChillNetease.Plugin
         // ---- 状态 ----
         private static View _view = View.Playlists;
         private static bool _windowOpen;
-        private static bool _keyF7Down, _keyUpDown, _keyDownDown, _keyEnterDown, _keyLeftDown, _keyRightDown, _keyDeleteDown, _lmbDown;
+        private static bool _keyF7Down, _keyUpDown, _keyDownDown, _keyEnterDown, _keyLeftDown, _keyRightDown, _keyDeleteDown, _lmbDown, _rmbDown;
         private static int _selected;
         private static int _scrollOffset;
         private static PlaylistGroup _group = PlaylistGroup.Mine;
@@ -158,6 +159,7 @@ namespace ChillNetease.Plugin
         private static GUIStyle _centerStyle;  // 居中小字
         private static GUIStyle _inputStyle;   // 输入框文字
         private static GUIStyle _panelBg, _menuBg, _hoverBg, _selectedBg, _inputBg, _qrBg;
+        private static GUIStyle _switchOnBg, _switchOffBg, _switchKnob;
         private static Texture2D _accentTex, _lineTex;
         private static bool _stylesReady;
 
@@ -218,6 +220,9 @@ namespace ChillNetease.Plugin
             _selectedBg = Rounded(new Color(1f, 1f, 1f, 0.085f), Color.clear, 6);
             _inputBg = Rounded(new Color(1f, 1f, 1f, 0.06f), new Color(1f, 1f, 1f, 0.08f), 8);
             _qrBg = Rounded(Color.white, Color.clear, 8);
+            _switchOnBg = Rounded(new Color(ColAccent.r, ColAccent.g, ColAccent.b, 0.9f), Color.clear, 8);
+            _switchOffBg = Rounded(new Color(1f, 1f, 1f, 0.16f), Color.clear, 8);
+            _switchKnob = Rounded(new Color(0.97f, 0.97f, 0.98f), Color.clear, 6);
             _accentTex = MakeTex(ColAccent);
             _lineTex = MakeTex(new Color(1f, 1f, 1f, 0.07f));
             _stylesReady = true;
@@ -270,13 +275,22 @@ namespace ChillNetease.Plugin
         public static bool IsOpen => _windowOpen;
 
         /// <summary>
-        /// 鼠标是否落在面板矩形内（面板未打开时恒为 false）。
-        /// 供输入拦截（InputBlockPatches）判定"这一击是否该被面板吃掉"——
-        /// 复用面板自己的坐标换算，保证"画出来的位置"和"拦截的位置"永远一致。
+        /// 弹窗打开时释放插件的输入遮挡层。
+        /// </summary>
+        internal static void HideForExit()
+        {
+            _menuOpen = false;
+            CloseCollectMenu();
+            PanelBlocker.Sync(false, default);
+        }
+
+        /// <summary>
+        /// 鼠标是否落在面板矩形内（面板未打开 / 退出确认弹窗显示中时恒为 false）。
+        /// 供输入拦截（InputBlockPatches）判定"这一击是否该被面板吃掉"。
         /// </summary>
         public static bool IsPointerOverPanel()
         {
-            if (!_windowOpen) return false;
+            if (!_windowOpen || ExitOverlayGuard.Hidden) return false;
             if (!TryGetClientPoint(out var p)) return false;
             return WindowRect.Contains(p);
         }
@@ -285,6 +299,7 @@ namespace ChillNetease.Plugin
         {
             _windowOpen = !_windowOpen;
             _menuOpen = false;
+            CloseCollectMenu();
             if (_windowOpen)
             {
                 // 首帧只画 3 行，之后每帧 +4 行（见 AdvanceWarmup）：
@@ -345,6 +360,7 @@ namespace ChillNetease.Plugin
         {
             // 先消费后台线程排进来的动作（Unity API 只能在主线程调用）
             DrainMainQueue();
+            DailyTick();
 
             // 面板位置：屏幕最上方、水平居中
             WindowRect.x = (Screen.width - WindowRect.width) / 2f;
@@ -353,8 +369,9 @@ namespace ChillNetease.Plugin
             // 输入遮挡层：Ensure 幂等（首次 Tick 创建），Sync 每帧跟随面板矩形。
             // 必须在 WindowRect 更新之后同步，保证「画在哪就挡在哪」。
             PanelBlocker.Ensure();
-            PanelBlocker.Sync(_windowOpen, WindowRect);
-            if (_windowOpen) PanelBlocker.Diagnose();
+            TickLikes();
+            PanelBlocker.Sync(_windowOpen && !ExitOverlayGuard.Hidden, WindowRect);
+            if (_windowOpen && !ExitOverlayGuard.Hidden) PanelBlocker.Diagnose();
 
             AdvanceWarmup();
             MusicImporter.Pump();
@@ -370,7 +387,12 @@ namespace ChillNetease.Plugin
                 ShowToast("无法播放: " + Truncate(MusicImporter.LastFailure, 42));
                 MusicImporter.LastFailure = null;
             }
-            HandleInput();
+            if (ExitOverlayGuard.Hidden)
+            {
+                _lmbDown = Key(VK_LBUTTON);
+                _rmbDown = Key(VK_RBUTTON);
+            }
+            else HandleInput();
         }
 
         /// <summary>OnGUI 渲染（组件调用）。</summary>
@@ -399,6 +421,7 @@ namespace ChillNetease.Plugin
             }
             DrawFooter();
             DrawMenu(); // 最后画，盖在列表上面
+            DrawCollectMenu();
         }
 
         /// <summary>面板打开后逐帧放宽绘制行数（每帧 +4 行，约 6 帧画满）。</summary>
@@ -434,7 +457,7 @@ namespace ChillNetease.Plugin
             {
                 0 => "网易云音乐 搜索 我的 收藏 导入 漫游FM 私人推荐 歌单 导入歌单链接 切回游戏自带音乐 退出登录",
                 1 => "选择 打开 播放 返回 切换分组 删除 粘贴 输入歌名或歌手 粘贴网易云歌单链接 正在加载歌曲",
-                _ => "正在获取播放地址 正在缓冲 正在搜索 获取二维码 用网易云音乐扫码登录 关闭 还没有导入的歌单可在右上角中链接",
+                _ => "正在获取播放地址 正在缓冲 正在搜索 获取二维码 用网易云音乐扫码登录 关闭 还没有导入的歌单可在右上角中链接 歌词 上下句 显示 翻译 关 当前句 字号 小 中 大 每日推荐 点红心喜欢 已喜欢 已取消喜欢 点击刷新 更新中 收藏到歌单 右键收藏 已收藏",
             };
             GUI.Label(new Rect(-6000f, -6000f, 2000f, 300f), text, _rowStyle);
             GUI.Label(new Rect(-6000f, -5700f, 2000f, 300f), text, _smallStyle);
@@ -468,20 +491,24 @@ namespace ChillNetease.Plugin
             if (!_windowOpen) return;
 
             bool up = Key(VK_UP), down = Key(VK_DOWN), enter = Key(VK_RETURN), left = Key(VK_LEFT), right = Key(VK_RIGHT);
-            if (up && !_keyUpDown) MoveSelection(-1);
-            if (down && !_keyDownDown) MoveSelection(1);
-            if (enter && !_keyEnterDown) Activate();
+            bool modalOpen = _menuOpen || _collectOpen;
             if (left && !_keyLeftDown) GoBack();
-            if (right && !_keyRightDown)
+            if (!modalOpen)
             {
-                if (_view == View.Playlists) CycleGroup(1); // 歌单视图：→ 切换分组标签页
-                else Activate();
+                if (up && !_keyUpDown) MoveSelection(-1);
+                if (down && !_keyDownDown) MoveSelection(1);
+                if (enter && !_keyEnterDown) Activate();
+                if (right && !_keyRightDown)
+                {
+                    if (_view == View.Playlists) CycleGroup(1); // 歌单视图：→ 切换分组标签页
+                    else Activate();
+                }
             }
             _keyUpDown = up; _keyDownDown = down; _keyEnterDown = enter; _keyLeftDown = left; _keyRightDown = right;
 
             // Delete 键：歌单视图导入分组下删除选中的导入歌单
             bool del = Key(VK_DELETE);
-            if (del && !_keyDeleteDown && _view == View.Playlists && _group == PlaylistGroup.Imported &&
+            if (!modalOpen && del && !_keyDeleteDown && _view == View.Playlists && _group == PlaylistGroup.Imported &&
                 _selected > 0 && _selected - 1 < _imported.Count)
             {
                 DeleteImported(_imported[_selected - 1].Id);
@@ -489,7 +516,7 @@ namespace ChillNetease.Plugin
             _keyDeleteDown = del;
 
             // 搜索视图：文本输入（ASCII 键 + Ctrl+V 粘贴 + Backspace）
-            if (_view == View.Search)
+            if (!modalOpen && _view == View.Search)
             {
                 HandleSearchTextInput();
             }
@@ -500,10 +527,19 @@ namespace ChillNetease.Plugin
             {
                 if (TryGetClientPoint(out var p))
                 {
-                    HandleClick(p);
+                    if (_collectOpen) HandleCollectClick(p); // 收藏菜单打开时：这一击只给菜单
+                    else HandleClick(p);
                 }
             }
             _lmbDown = lmb;
+
+            // 右键：歌曲行上 → 收藏到歌单
+            bool rmb = Key(VK_RBUTTON);
+            if (rmb && !_rmbDown && TryGetClientPoint(out var rp))
+            {
+                HandleRightClick(rp);
+            }
+            _rmbDown = rmb;
         }
 
         private static bool Key(int vk) => (GetAsyncKeyState(vk) & 0x8000) != 0;
@@ -518,10 +554,17 @@ namespace ChillNetease.Plugin
             if (ev == null || ev.type != EventType.ScrollWheel) return;
             if (!TryGetClientPoint(out var mp)) return;
             if (!WindowRect.Contains(mp)) return;
-            if (mp.y < ListTop()) return; // 标题/按钮区不滚动
 
             float dy = ev.delta.y;
             if (dy == 0f) return;
+            // 收藏菜单打开时：滚轮只滚菜单（落在菜单外则不滚，避免底下列表跟着动）
+            if (_collectOpen)
+            {
+                ScrollCollectMenu(mp, dy < 0f ? -1 : 1);
+                ev.Use();
+                return;
+            }
+            if (mp.y < ListTop()) return; // 标题/按钮区不滚动
             int count = ListCount();
             if (count <= 0) return;
 
@@ -602,7 +645,7 @@ namespace ChillNetease.Plugin
         {
             if (_view == View.Playlists)
             {
-                return GroupListCount() + 1; // +1 = 置顶固定项"漫游FM"
+                return GroupListCount() + (_group == PlaylistGroup.Mine ? 2 : 1);
             }
             if (_view == View.Songs) return _songs.Count;
             if (_view == View.Search) return _searchResults.Count;
@@ -654,9 +697,10 @@ namespace ChillNetease.Plugin
 
         private static void GoBack()
         {
-            if (_menuOpen)
+            if (_menuOpen || _collectOpen)
             {
                 _menuOpen = false; // ← 先收起菜单
+                CloseCollectMenu();
                 return;
             }
             if (_view == View.Songs)
@@ -701,7 +745,15 @@ namespace ChillNetease.Plugin
                 StartFM(); // 置顶固定项：漫游FM
                 return;
             }
-            int real = _selected - 1; // 逻辑行 0 是 FM，歌单从行 1 起
+            if (_group == PlaylistGroup.Mine && _selected == 1)
+            {
+                DailyTick(true);
+                if (dailyUser <= 0) { ShowToast("请先登录网易云"); return; }
+                DisplayDaily();
+                ShowToast("正在刷新每日推荐…");
+                return;
+            }
+            int real = _selected - (_group == PlaylistGroup.Mine ? 2 : 1);
             if (_group == PlaylistGroup.Imported)
             {
                 if (real < 0 || real >= _imported.Count) return;
@@ -1236,6 +1288,8 @@ namespace ChillNetease.Plugin
             }
             catch { ShowToast("退出失败"); }
 
+            ClearDaily();
+            Plugin.OwnUserId = 0;
             // 清空本地数据
             _mine.Clear();
             _collected.Clear();
@@ -1254,11 +1308,11 @@ namespace ChillNetease.Plugin
             // 菜单展开时：点菜单项执行，点其他任何地方只收起菜单（这一击不再穿透到下面的行）
             if (_menuOpen)
             {
-                for (int i = 0; i < MenuItems.Length; i++)
+                for (int i = 0; i < MenuItemCount; i++)
                 {
                     if (RMenuItem(i).Contains(p))
                     {
-                        ActivateMenuItem(i);
+                        ClickMenuItem(i, p);
                         return;
                     }
                 }
@@ -1317,6 +1371,15 @@ namespace ChillNetease.Plugin
                 return;
             }
 
+            // 歌曲行尾 ♥：只切换喜欢，不播放
+            var heartSong = SongAtRow(idx);
+            if (heartSong != null && _likesLoaded && RHeart(RRow(row)).Contains(p))
+            {
+                _selected = idx;
+                ToggleLike(heartSong);
+                return;
+            }
+
             _selected = idx;
             if (_view == View.Search && !_importingLink)
             {
@@ -1346,28 +1409,24 @@ namespace ChillNetease.Plugin
                 try
                 {
                     var songs = Plugin.Bridge?.GetPlaylistSongs(playlistId, true);
-                    lock (_songs)
+                    RunOnMain(() =>
                     {
+                        if (_view != View.Songs || _currentPlaylistId != playlistId) return;
                         _songs.Clear();
                         if (songs != null) _songs.AddRange(songs);
-                    }
-                    _songsLoading = false;
-                    // 预加载收藏状态
-                    try
-                    {
-                        var likes = Plugin.Bridge?.GetLikeSongs(true);
-                        if (likes != null)
-                        {
-                            lock (_likedIds) { _likedIds.Clear(); foreach (var s in likes) _likedIds.Add(s.Id); }
-                        }
-                    }
-                    catch { }
-                    Plugin.LogInfo($"[Netease] 歌单歌曲加载完成: {_songs.Count} 首");
+                        _songsLoading = false;
+                    });
+                    // 「我喜欢」状态由 TickLikes 按账号统一加载（驱动游戏星星）
+                    Plugin.LogInfo($"[Netease] 歌单歌曲加载完成: {songs?.Count ?? 0} 首");
                 }
                 catch (Exception ex)
                 {
-                    _songsLoading = false;
-                    _songsLoadError = ex.Message;
+                    RunOnMain(() =>
+                    {
+                        if (_view != View.Songs || _currentPlaylistId != playlistId) return;
+                        _songsLoading = false;
+                        _songsLoadError = ex.Message;
+                    });
                     Plugin.LogWarn("[Netease] 歌单歌曲加载失败: " + ex.Message);
                 }
             });
@@ -1415,19 +1474,66 @@ namespace ChillNetease.Plugin
         /// <summary>输入框内右侧的"搜索/导入"按钮。</summary>
         private static Rect RSearchBtn() { var b = RSearchBox(); return new Rect(b.xMax - 56, b.y, 56, b.height); }
 
-        private static readonly string[] MenuItems = { "导入歌单链接", "切回游戏自带音乐", "退出登录" };
+        /// <summary>··· 菜单条目。歌词开关打开时，下面展开上下句 / 翻译 / 字号三行设置。</summary>
+        private enum MenuEntry { Import, Lyrics, LyricContext, LyricTrans, LyricSize, Restore, Logout }
+        private static readonly MenuEntry[] MenuExpanded =
+            { MenuEntry.Import, MenuEntry.Lyrics, MenuEntry.LyricContext, MenuEntry.LyricTrans, MenuEntry.LyricSize, MenuEntry.Restore, MenuEntry.Logout };
+        private static readonly MenuEntry[] MenuCollapsed =
+            { MenuEntry.Import, MenuEntry.Lyrics, MenuEntry.Restore, MenuEntry.Logout };
+        private static MenuEntry[] MenuEntries => LyricOverlay.Enabled ? MenuExpanded : MenuCollapsed;
+        private static int MenuItemCount => MenuEntries.Length;
+
+        private static readonly string[] SegContext = { "关", "显示" };
+        private static readonly string[] SegTrans = { "关", "当前句" };
+        private static readonly string[] SegSize = { "小", "中", "大" };
+
+        private static string MenuItemLabel(MenuEntry e)
+        {
+            switch (e)
+            {
+                case MenuEntry.Import: return "导入歌单链接";
+                case MenuEntry.Lyrics: return "歌词";
+                case MenuEntry.LyricContext: return "上下句";
+                case MenuEntry.LyricTrans: return "翻译";
+                case MenuEntry.LyricSize: return "字号";
+                case MenuEntry.Restore: return "切回游戏自带音乐";
+                default: return "退出登录";
+            }
+        }
+
+        /// <summary>设置行的分段选项与当前选中项；非设置行返回 null。</summary>
+        private static string[] MenuSegments(MenuEntry e, out int current)
+        {
+            switch (e)
+            {
+                case MenuEntry.LyricContext: current = LyricOverlay.ShowContext ? 1 : 0; return SegContext;
+                case MenuEntry.LyricTrans: current = LyricOverlay.Translate ? 1 : 0; return SegTrans;
+                case MenuEntry.LyricSize: current = LyricOverlay.Size; return SegSize;
+                default: current = -1; return null;
+            }
+        }
+
         private const float MenuItemH = 30f;
         private static Rect RMenu()
         {
             var m = RMore();
-            float w = 164f;
-            return new Rect(m.xMax - w, m.yMax + 4, w, MenuItems.Length * MenuItemH + 8);
+            float w = 220f;
+            return new Rect(m.xMax - w, m.yMax + 4, w, MenuItemCount * MenuItemH + 8);
         }
         private static Rect RMenuItem(int i)
         {
             var r = RMenu();
             return new Rect(r.x + 4, r.y + 4 + i * MenuItemH, r.width - 8, MenuItemH);
         }
+        /// <summary>设置行右侧分段控件的第 k 段（共 n 段）。</summary>
+        private static Rect RMenuSegment(Rect row, int k, int n)
+        {
+            float x0 = row.x + 62f, w = row.xMax - 6f - x0;
+            float seg = w / n;
+            return new Rect(x0 + k * seg, row.y + 4, seg, row.height - 8);
+        }
+        /// <summary>歌词开关的滑块轨道。</summary>
+        private static Rect RMenuSwitch(Rect row) => new Rect(row.xMax - 42f, row.y + 6f, 32f, 18f);
 
         /// <summary>列表区顶部（各视图不同）。</summary>
         private static float ListTop()
@@ -1582,7 +1688,12 @@ namespace ChillNetease.Plugin
                         DrawRow(rect, logical, "漫游FM", "私人推荐", true);
                         continue;
                     }
-                    int idx = logical - 1;
+                    if (_group == PlaylistGroup.Mine && logical == 1)
+                    {
+                        DrawRow(rect, logical, "每日推荐", dailyTask != null ? "更新中" : "点击刷新", true);
+                        continue;
+                    }
+                    int idx = logical - (_group == PlaylistGroup.Mine ? 2 : 1);
                     if (idx >= list.Count) break;
                     var pl = list[idx];
                     DrawRow(rect, logical, pl.Name, pl.SongCount.ToString(), pl.CoverUrl != null);
@@ -1633,7 +1744,9 @@ namespace ChillNetease.Plugin
                 int idx = _scrollOffset + i;
                 if (idx >= _searchResults.Count) break;
                 var s = _searchResults[idx];
-                DrawRow(RRow(i), idx, $"{s.Name}  ·  {s.ArtistName}", null, true);
+                var row = RRow(i);
+                DrawRow(row, idx, $"{s.Name}  ·  {s.ArtistName}", null, true, HeartSlotW);
+                DrawHeart(row, s);
             }
         }
 
@@ -1660,8 +1773,9 @@ namespace ChillNetease.Plugin
                     int idx = _scrollOffset + i;
                     if (idx >= _songs.Count) break;
                     var s = _songs[idx];
-                    bool liked = _likedIds.Contains(s.Id);
-                    DrawRow(RRow(i), idx, $"{s.Name}  ·  {s.ArtistName}", liked ? "♥" : null, true);
+                    var row = RRow(i);
+                    DrawRow(row, idx, $"{s.Name}  ·  {s.ArtistName}", null, true, HeartSlotW);
+                    DrawHeart(row, s);
                 }
             }
         }
@@ -1669,7 +1783,7 @@ namespace ChillNetease.Plugin
         /// <summary>
         /// 列表行：扁平无边框。悬停轻微提亮；选中 = 浅底 + 左侧琥珀色细条。meta 为右侧灰色小字（可空）。
         /// </summary>
-        private static void DrawRow(Rect rect, int idx, string label, string meta, bool enabled)
+        private static void DrawRow(Rect rect, int idx, string label, string meta, bool enabled, float tailW = 0f)
         {
             bool sel = idx == _selected;
             if (sel)
@@ -1684,7 +1798,7 @@ namespace ChillNetease.Plugin
 
             float metaW = string.IsNullOrEmpty(meta) ? 0f : 64f;
             _rowStyle.normal.textColor = sel ? ColText : enabled ? ColSub : ColFaint;
-            GUI.Label(new Rect(rect.x + 12, rect.y, rect.width - 20 - metaW, rect.height), label ?? "", _rowStyle);
+            GUI.Label(new Rect(rect.x + 12, rect.y, rect.width - 20 - metaW - tailW, rect.height), label ?? "", _rowStyle);
             if (metaW > 0f)
             {
                 _metaStyle.normal.textColor = sel ? ColSub : ColFaint;
@@ -1729,11 +1843,11 @@ namespace ChillNetease.Plugin
             switch (_view)
             {
                 case View.Login: return "用网易云音乐 App 扫码登录 · F6 关闭";
-                case View.Songs: return "↑↓ 选择 · Enter 播放 · ← 返回";
+                case View.Songs: return "Enter 播放 · 点红心喜欢 · 右键收藏到歌单";
                 case View.Search:
                     return _importingLink
                         ? "Ctrl+V 粘贴链接 · Enter 导入 · ← 返回"
-                        : "Ctrl+V 粘贴 · Enter 搜索/播放 · ← 返回";
+                        : "Enter 搜索/播放 · 点红心喜欢 · 右键收藏";
                 default:
                     return _group == PlaylistGroup.Imported
                         ? "Enter 打开 · Delete 删除 · → 切换分组"
@@ -1745,33 +1859,86 @@ namespace ChillNetease.Plugin
         {
             if (!_menuOpen || _view != View.Playlists) return;
             GUI.Box(RMenu(), GUIContent.none, _menuBg);
-            for (int i = 0; i < MenuItems.Length; i++)
+            var entries = MenuEntries;
+            for (int i = 0; i < entries.Length; i++)
             {
+                var e = entries[i];
                 var r = RMenuItem(i);
+                var segs = MenuSegments(e, out int cur);
+                if (segs != null)
+                {
+                    // 设置行：左侧缩进小标题 + 右侧分段选择
+                    _smallStyle.normal.textColor = ColMuted;
+                    GUI.Label(new Rect(r.x + 22, r.y, 40, r.height), MenuItemLabel(e), _smallStyle);
+                    for (int k = 0; k < segs.Length; k++)
+                    {
+                        var sr = RMenuSegment(r, k, segs.Length);
+                        bool on = k == cur, segHot = Hover(sr);
+                        if (on) GUI.Box(sr, GUIContent.none, _selectedBg);
+                        else if (segHot) GUI.Box(sr, GUIContent.none, _hoverBg);
+                        _centerStyle.normal.textColor = on ? ColAccent : segHot ? ColText : ColMuted;
+                        GUI.Label(sr, segs[k], _centerStyle);
+                    }
+                    continue;
+                }
+
                 bool hot = Hover(r);
                 if (hot) GUI.Box(r, GUIContent.none, _hoverBg);
-                bool danger = i == MenuItems.Length - 1;
+                bool danger = e == MenuEntry.Logout;
                 _rowStyle.normal.textColor = danger ? (hot ? ColDanger : ColMuted) : (hot ? ColText : ColSub);
-                GUI.Label(new Rect(r.x + 10, r.y, r.width - 14, r.height), MenuItems[i], _rowStyle);
+                GUI.Label(new Rect(r.x + 10, r.y, r.width - 14, r.height), MenuItemLabel(e), _rowStyle);
+                if (e == MenuEntry.Lyrics)
+                {
+                    bool on = LyricOverlay.Enabled;
+                    var track = RMenuSwitch(r);
+                    GUI.Box(track, GUIContent.none, on ? _switchOnBg : _switchOffBg);
+                    GUI.Box(new Rect(on ? track.xMax - 16f : track.x + 2f, track.y + 2f, 14f, 14f), GUIContent.none, _switchKnob);
+                }
             }
         }
 
-        private static void ActivateMenuItem(int i)
+        /// <summary>点菜单第 i 项。歌词相关设置点完不收起菜单，方便连续调整。</summary>
+        private static void ClickMenuItem(int i, Vector2 p)
         {
-            _menuOpen = false;
-            switch (i)
+            var e = MenuEntries[i];
+            var segs = MenuSegments(e, out _);
+            if (segs != null)
             {
-                case 0:
+                var row = RMenuItem(i);
+                for (int k = 0; k < segs.Length; k++)
+                {
+                    if (!RMenuSegment(row, k, segs.Length).Contains(p)) continue;
+                    switch (e)
+                    {
+                        case MenuEntry.LyricContext: LyricOverlay.ShowContext = k == 1; break;
+                        case MenuEntry.LyricTrans: LyricOverlay.Translate = k == 1; break;
+                        case MenuEntry.LyricSize: LyricOverlay.Size = k; break;
+                    }
+                    Plugin.LogInfo($"[Lyrics] {e} -> {segs[k]}");
+                }
+                return;
+            }
+
+            switch (e)
+            {
+                case MenuEntry.Lyrics:
+                    LyricOverlay.Enabled = !LyricOverlay.Enabled;
+                    Plugin.LogInfo("[Lyrics] Enabled " + LyricOverlay.Enabled);
+                    return; // 不收起：打开后直接在下面展开设置
+                case MenuEntry.Import:
+                    _menuOpen = false;
                     EnterImportLink();
-                    break;
-                case 1:
+                    return;
+                case MenuEntry.Restore:
+                    _menuOpen = false;
                     ShowToast(PlaylistLink.RestoreGameMusicTag()
                         ? "已切回游戏自带音乐"
                         : "切回失败，请在游戏标签下拉框选择「全部」");
-                    break;
-                case 2:
+                    return;
+                case MenuEntry.Logout:
+                    _menuOpen = false;
                     LogoutAccount();
-                    break;
+                    return;
             }
         }
 
@@ -1855,6 +2022,8 @@ namespace ChillNetease.Plugin
 
         private void OnGUI()
         {
+            if (ExitOverlayGuard.Hidden) return;
+            LyricOverlay.Draw();
             NeteaseUi.Render();
         }
 

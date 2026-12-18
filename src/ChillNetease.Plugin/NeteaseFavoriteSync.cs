@@ -63,6 +63,7 @@ namespace ChillNetease.Plugin
                 try
                 {
                     var ok = bridge.SetLike(songId, like);
+                    if (ok) NeteaseUi.RunOnMain(NeteaseUi.RefreshLikes);
                     Plugin.LogInfo($"[Netease] 网易云{(like ? "红心" : "取消红心")}: songId={songId} {(ok ? "成功" : "失败 " + bridge.LastError())}");
                 }
                 catch (Exception ex)

@@ -258,6 +258,7 @@ namespace ChillNetease.Plugin
                 try
                 {
                     var clip = old.AudioClip;
+                    if (clip != null) LyricIds.Remove(clip);
                     old.AudioClip = null;
                     if (clip != null) UnityEngine.Object.Destroy(clip);
                 }
@@ -266,6 +267,20 @@ namespace ChillNetease.Plugin
                     Plugin.LogWarn("[Netease] 释放旧音频失败（可忽略）: " + ex.Message);
                 }
             }
+        }
+
+        /// <summary>AudioClip → 网易云歌曲 ID（歌词/红心识别当前歌用；Clip 释放时同步移除）。</summary>
+        internal static readonly System.Collections.Generic.Dictionary<AudioClip,long> LyricIds = new System.Collections.Generic.Dictionary<AudioClip,long>();
+
+        private static void PruneLyricIds()
+        {
+            if (LyricIds.Count < 8) return;
+            var dead = new System.Collections.Generic.List<AudioClip>();
+            foreach (var kv in LyricIds)
+            {
+                if (kv.Key == null) dead.Add(kv.Key);
+            }
+            for (int i = 0; i < dead.Count; i++) LyricIds.Remove(dead[i]);
         }
 
         /// <summary>当前正在导入的请求（单飞，简单起见同一时间只导一首）。</summary>
@@ -373,6 +388,11 @@ namespace ChillNetease.Plugin
             {
                 // 关键：给 AudioClip 设置名称——游戏原生 GetCurrentMusicProgress 依据
                 // PlayingMusic.AudioClipName（=clip.name）判断是否有进度，为空则进度条空、切歌失效
+                if (imp.Clip != null)
+                {
+                    PruneLyricIds();
+                    LyricIds[imp.Clip] = imp.Song.Id;
+                }
                 if (imp.Clip != null && string.IsNullOrEmpty(imp.Clip.name))
                 {
                     imp.Clip.name = "netease_" + imp.Song.Id;

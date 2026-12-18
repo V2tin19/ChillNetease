@@ -42,6 +42,18 @@ namespace ChillNetease.Plugin
         /// </summary>
         public static BepInEx.Configuration.ConfigEntry<int> MaxInjectedSongs;
 
+        /// <summary>是否在游戏主界面底部显示同步歌词（可在 F6 面板 ··· 菜单切换）。</summary>
+        public static BepInEx.Configuration.ConfigEntry<bool> EnableLyrics;
+
+        /// <summary>翻译：外语歌在当前句下方附加中文译文。</summary>
+        public static BepInEx.Configuration.ConfigEntry<bool> LyricsBilingual;
+
+        /// <summary>显示上一句 / 下一句（false = 只显示当前句）。</summary>
+        public static BepInEx.Configuration.ConfigEntry<bool> LyricsShowContext;
+
+        /// <summary>歌词字号档位：0 小 / 1 中 / 2 大。</summary>
+        public static BepInEx.Configuration.ConfigEntry<int> LyricsSize;
+
         /// <summary>
         /// 登录后初始化：读用户信息 + 预加载歌单（登录成功/插件启动共用）。
         /// </summary>
@@ -92,6 +104,15 @@ namespace ChillNetease.Plugin
             MaxInjectedSongs = Config.Bind("Performance", "MaxInjectedSongs", 1000,
                 "注入游戏播放列表的最大曲目数（大歌单防卡顿）。" +
                 "播放/切歌接近窗口末尾会自动追加后续歌曲，随机模式在全量歌单中随机。0 = 不限制");
+            EnableLyrics = Config.Bind("Display", "EnableLyrics", true,
+                "在游戏主界面底部显示网易云同步歌词（F6 面板 ··· 菜单可开关，并设置上下句 / 翻译 / 字号）。剧情对话期间自动隐藏");
+            LyricsBilingual = Config.Bind("Display", "LyricsBilingual", true,
+                "外语歌词显示翻译：在当前句下方附加中文译文（与上下句设置同时生效）");
+            LyricsShowContext = Config.Bind("Display", "LyricsShowContext", true,
+                "歌词同时显示上一句和下一句（false = 只显示当前句）");
+            LyricsSize = Config.Bind("Display", "LyricsSize", 1,
+                new BepInEx.Configuration.ConfigDescription("歌词字号：0 小 / 1 中 / 2 大",
+                    new BepInEx.Configuration.AcceptableValueRange<int>(0, 2)));
             Logger.LogInfo($"{PluginName} {PluginVersion} loaded");
 
             // 0. 加载本地导入歌单存档（重启保留，稍后由 NeteaseUi 在 MusicService 就绪后恢复注入）
@@ -115,6 +136,8 @@ namespace ChillNetease.Plugin
             // 2. Harmony 挂钩游戏每帧方法 + 应用补丁（MusicService + MusicUI 切歌按钮）
             var harmony = new Harmony(PluginGuid);
             InstallTickPatch(harmony);
+            ExitOverlayGuard.Install(harmony);
+            StoryOverlayGuard.Install(harmony);
             try
             {
                 harmony.PatchAll(); // MusicServicePatches / MusicUiPatches

@@ -139,8 +139,10 @@ namespace ChillNetease.Plugin
             for (int i = from; i < to && i < _fullSongs.Count; i++)
             {
                 var s = _fullSongs[i];
+                // 网易云「我喜欢」过的歌直接带上 Favorite 位 → 游戏播放列表里的星星会亮（星星只看 Tag）
+                var tag = NeteaseUi.IsLiked(s.Id) ? (AudioTag)((int)NeteaseTag | (int)AudioTag.Favorite) : NeteaseTag;
                 var audio = GameAudioInfo.CreateNormal(
-                    null, NeteaseTag,
+                    null, tag,
                     s.Name, s.ArtistName,
                     "netease_" + s.Id, true, null, null);
                 UuidSongCache["netease_" + s.Id] = s;
@@ -148,6 +150,24 @@ namespace ChillNetease.Plugin
                 items.Add(audio);
             }
             return items;
+        }
+
+        /// <summary>
+        /// 网易云「我喜欢」列表刷新后，同步已注入曲目的 Favorite 位（游戏星星 ← 网易云红心）。
+        /// 只改内存里的 Tag，不调 Register/UnregisterFavoriteMusic——那两个会写游戏存档，还会反向触发网易云同步。
+        /// 正在显示的星星要等游戏列表下次刷新该行时才会更新图标。
+        /// </summary>
+        public static void ApplyLikedFlags(HashSet<long> liked)
+        {
+            if (liked == null) return;
+            int fav = (int)AudioTag.Favorite;
+            foreach (var kv in UuidAudioMap)
+            {
+                var audio = kv.Value;
+                if (audio == null || !long.TryParse(kv.Key.Substring(8), out var id)) continue;
+                int tag = (int)audio.Tag;
+                audio.Tag = (AudioTag)(liked.Contains(id) ? tag | fav : tag & ~fav);
+            }
         }
 
         // ---------------- 漫游 FM：末尾自动续取 ----------------
