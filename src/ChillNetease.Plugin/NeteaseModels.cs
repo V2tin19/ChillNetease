@@ -68,6 +68,8 @@ namespace ChillNetease.Plugin
         [JsonProperty("songCount")] public int SongCount { get; set; }
         [JsonProperty("coverUrl")] public string CoverUrl { get; set; }
         [JsonProperty("creatorId")] public long CreatorId { get; set; }
+        /// <summary>网易云歌单类型：5 =「我喜欢的音乐」。旧版桥接 DLL 不返回该字段（恒为 0）。</summary>
+        [JsonProperty("specialType")] public int SpecialType { get; set; }
 
         /// <summary>是否当前账号创建（用于"我创建的/我收藏的"分组）。</summary>
         public bool IsMine { get; set; }

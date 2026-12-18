@@ -67,12 +67,19 @@ namespace ChillNetease.Plugin
                 bool visible = dailyOpen;
                 if (done.IsFaulted || done.Result == null || done.Result.Count == 0)
                 {
+                    var baseEx = done.Exception?.GetBaseException();
+                    bool dllMismatch = baseEx is EntryPointNotFoundException;
                     dailyRetry = DateTime.UtcNow.AddMinutes(10);
-                    Plugin.LogWarn("[Daily] " + (done.Exception?.GetBaseException().Message ?? "No data"));
+                    Plugin.LogWarn("[Daily] " + (baseEx?.Message ?? "No data"));
                     if (visible)
                     {
                         _songsLoading = false;
-                        if (daily == null) _songsLoadError = "日推获取失败，请检查登录后返回重试";
+                        if (dllMismatch)
+                        {
+                            if (daily == null) _songsLoadError = "请同时更新 ChillNetease.dll";
+                            else ShowToast("请同时更新 ChillNetease.dll");
+                        }
+                        else if (daily == null) _songsLoadError = "日推获取失败，请检查登录后返回重试";
                         else ShowToast("刷新失败，保留上次推荐");
                     }
                 }

@@ -287,6 +287,47 @@ namespace ChillNetease.Plugin
 
         public string GetSongLyric(long songId) => TakeString(NeteaseGetSongLyric(songId));
 
+        [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+        private static extern IntPtr NeteaseGetSongLyricBundle(long songId);
+
+        private sealed class LyricBundleJson
+        {
+            [JsonProperty("lrc")] public string Lrc { get; set; }
+            [JsonProperty("tlyric")] public string Tlyric { get; set; }
+        }
+
+        private static bool _lyricBundleMissing;
+
+        /// <summary>
+        /// 原文 + 翻译歌词。返回 false = 请求失败（可重试）；返回 true 时 lrc/tlyric 可能为空（没有歌词 / 没有翻译）。
+        /// 旧版 ChillNetease.dll 没有 NeteaseGetSongLyricBundle → 自动退回只取原文（无翻译）。
+        /// </summary>
+        public bool TryGetSongLyrics(long songId, out string lrc, out string tlyric)
+        {
+            lrc = null;
+            tlyric = null;
+            if (!_lyricBundleMissing)
+            {
+                try
+                {
+                    var json = TakeString(NeteaseGetSongLyricBundle(songId));
+                    if (json == null) return false;
+                    var bundle = JsonConvert.DeserializeObject<LyricBundleJson>(json);
+                    lrc = bundle?.Lrc ?? "";
+                    tlyric = bundle?.Tlyric ?? "";
+                    return true;
+                }
+                catch (EntryPointNotFoundException)
+                {
+                    _lyricBundleMissing = true;
+                    Plugin.LogWarn("[Lyrics] 当前 ChillNetease.dll 不支持歌词翻译，已退回只显示原文（请同时更新 ChillNetease.dll）");
+                }
+            }
+            lrc = GetSongLyric(songId);
+            tlyric = "";
+            return lrc != null;
+        }
+
         /// <summary>音质枚举 → quality 字符串。</summary>
         public static string QualityToString(AudioQuality q) => q switch
         {

@@ -47,6 +47,18 @@ var (
 	eapiKey            = []byte("e82ckenh8dichen8")
 )
 
+// loggedInUid 在锁内读取当前登录用户 ID（未登录返回 0）。
+// 后台线程（红心状态刷新、日推、歌词等）会并发调用导出函数，而 invalidateSession 随时可能把
+// currentUser 置空——不加锁地 `currentUser != nil` 后再取 `.UserId` 会空指针 panic，带崩整个游戏。
+func loggedInUid() int64 {
+	sessionMutex.Lock()
+	defer sessionMutex.Unlock()
+	if currentUser == nil {
+		return 0
+	}
+	return currentUser.UserId
+}
+
 func invalidateSession(reason string) {
 	sessionMutex.Lock()
 	defer sessionMutex.Unlock()
@@ -493,7 +505,9 @@ func NeteaseRefreshLogin() C.int {
 		lastError = "Failed to parse user info: " + err.Error()
 		return 0
 	}
+	sessionMutex.Lock()
 	currentUser = &user
+	sessionMutex.Unlock()
 
 	// 提取 VIP 类型
 	if vipType, err := jsonparser.GetInt(resp, "profile", "vipType"); err == nil {
@@ -704,14 +718,15 @@ func fetchPlaylistSongsDirect(playlistId int64, getAll bool) ([]SongInfo, error)
 
 //export NeteaseGetLikeSongs
 func NeteaseGetLikeSongs(getAll C.int) *C.char {
-	if currentUser == nil || currentUser.UserId == 0 {
+	uid := loggedInUid() // 锁内取快照：currentUser 可能被其他线程的 invalidateSession 随时置空
+	if uid == 0 {
 		lastError = "Not logged in"
 		return nil
 	}
 
 	// 获取用户的第一个歌单（即"我喜欢的音乐"）
 	userPlaylists := service.UserPlaylistService{
-		Uid:    strconv.FormatInt(currentUser.UserId, 10),
+		Uid:    strconv.FormatInt(uid, 10),
 		Limit:  "1",
 		Offset: "0",
 	}
@@ -920,13 +935,14 @@ func NeteaseLikeSong(songId C.longlong, like C.int) C.int {
 // NeteaseGetLikeList 获取用户收藏的歌曲 ID 列表
 // 返回: JSON 数组字符串，包含收藏歌曲的 ID 列表
 func NeteaseGetLikeList() *C.char {
-	if currentUser == nil || currentUser.UserId == 0 {
+	uid := loggedInUid() // 锁内取快照：currentUser 可能被其他线程的 invalidateSession 随时置空
+	if uid == 0 {
 		lastError = "Not logged in"
 		return nil
 	}
 
 	likeListService := service.LikeListService{
-		UID: strconv.FormatInt(currentUser.UserId, 10),
+		UID: strconv.FormatInt(uid, 10),
 	}
 
 	code, resp := likeListService.LikeList()
@@ -946,11 +962,20 @@ func NeteaseGetLikeList() *C.char {
 	}
 
 	if response.Code != 200 {
+		if response.Code == 301 || response.Code == -462 {
+			invalidateSession(fmt.Sprintf("LikeList response code %d", response.Code))
+		}
 		lastError = "LikeList operation failed with code: " + strconv.FormatInt(response.Code, 10)
 		return nil
 	}
 
-	jsonBytes, err := json.Marshal(response.Ids)
+	// 一首都没喜欢过时 ids 为 nil，json.Marshal 会输出 "null"——C# 侧会把它当成"读取失败"，
+	// 导致红心永远停在"正在读取喜欢状态"。空列表必须输出 "[]"。
+	ids := response.Ids
+	if ids == nil {
+		ids = []int64{}
+	}
+	jsonBytes, err := json.Marshal(ids)
 	if err != nil {
 		lastError = "Failed to marshal like list: " + err.Error()
 		return nil
@@ -1083,21 +1108,14 @@ func NeteaseFMTrash(songId C.longlong) C.int {
 	return 1
 }
 
-//export NeteaseGetSongLyric
-// NeteaseGetSongLyric 获取歌曲歌词
-// songId: 歌曲 ID
-// 返回: LRC 格式歌词文本（原始文本，非 base64），失败返回 nil
-func NeteaseGetSongLyric(songId C.longlong) *C.char {
-	if !initialized {
-		lastError = "Not initialized"
-		return nil
-	}
-
-	ep := fmt.Sprintf("https://music.163.com/api/song/lyric?id=%d&lv=1&kv=1&tv=-1", int64(songId))
+// fetchLyricResponse 请求网易云歌词接口（lv=原文，tv=翻译），返回原始 JSON。
+// ok=false 表示请求失败（网络 / HTTP / 接口报错，含掉登录），调用方应返回 nil 让 C# 侧稍后重试。
+func fetchLyricResponse(songId int64) ([]byte, bool) {
+	ep := fmt.Sprintf("https://music.163.com/api/song/lyric?id=%d&lv=1&kv=1&tv=-1", songId)
 	req, err := http.NewRequest("GET", ep, nil)
 	if err != nil {
 		lastError = "SongLyric request error: " + err.Error()
-		return nil
+		return nil, false
 	}
 	req.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36")
 	req.Header.Set("Referer", "https://music.163.com")
@@ -1112,23 +1130,74 @@ func NeteaseGetSongLyric(songId C.longlong) *C.char {
 	httpResp, err := client.Do(req)
 	if err != nil {
 		lastError = "SongLyric HTTP error: " + err.Error()
-		return nil
+		return nil, false
 	}
 	defer httpResp.Body.Close()
 	resp, err := io.ReadAll(httpResp.Body)
 	if err != nil || httpResp.StatusCode != 200 {
 		lastError = fmt.Sprintf("SongLyric API returned HTTP %d", httpResp.StatusCode)
-		return nil
+		return nil, false
 	}
 
-	// 解析 lrc.lyric 字段
+	if apiCode, err := jsonparser.GetInt(resp, "code"); err == nil && apiCode != 200 {
+		if apiCode == 301 || apiCode == -462 {
+			invalidateSession(fmt.Sprintf("SongLyric response code %d", apiCode))
+		}
+		lastError = fmt.Sprintf("SongLyric API returned code %d", apiCode)
+		return nil, false
+	}
+	return resp, true
+}
+
+//export NeteaseGetSongLyric
+// NeteaseGetSongLyric 获取歌曲歌词（仅原文）
+// songId: 歌曲 ID
+// 返回: LRC 格式歌词文本。约定：nil = 请求失败（可重试）；"" = 这首歌确实没有歌词（纯音乐/未收录）
+func NeteaseGetSongLyric(songId C.longlong) *C.char {
+	if !initialized {
+		lastError = "Not initialized"
+		return nil
+	}
+	resp, ok := fetchLyricResponse(int64(songId))
+	if !ok {
+		return nil
+	}
 	lyric, err := jsonparser.GetString(resp, "lrc", "lyric")
 	if err != nil || lyric == "" {
 		lastError = "No lyric found in response"
+		return C.CString("")
+	}
+	return C.CString(lyric)
+}
+
+// LyricBundle 原文 + 翻译歌词（LRC 文本，没有的字段为空字符串）
+type LyricBundle struct {
+	Lrc    string `json:"lrc"`
+	Tlyric string `json:"tlyric"`
+}
+
+//export NeteaseGetSongLyricBundle
+// NeteaseGetSongLyricBundle 获取歌曲歌词（原文 + 中文翻译）
+// songId: 歌曲 ID
+// 返回: JSON {"lrc": "...", "tlyric": "..."}；nil = 请求失败（可重试）
+func NeteaseGetSongLyricBundle(songId C.longlong) *C.char {
+	if !initialized {
+		lastError = "Not initialized"
 		return nil
 	}
-
-	return C.CString(lyric)
+	resp, ok := fetchLyricResponse(int64(songId))
+	if !ok {
+		return nil
+	}
+	var bundle LyricBundle
+	bundle.Lrc, _ = jsonparser.GetString(resp, "lrc", "lyric")
+	bundle.Tlyric, _ = jsonparser.GetString(resp, "tlyric", "lyric")
+	data, err := json.Marshal(bundle)
+	if err != nil {
+		lastError = "Failed to marshal lyric bundle: " + err.Error()
+		return nil
+	}
+	return C.CString(string(data))
 }
 
 // fixStrategyCookies 修复上游库注入的假 cookie
@@ -1165,8 +1234,10 @@ func NeteaseLogout() C.int {
 	log.Printf("[NeteaseLogout] Logging out, clearing cookies and user data")
 
 	// 清除内存中的用户状态
+	sessionMutex.Lock()
 	currentUser = nil
 	currentVipType = 0
+	sessionMutex.Unlock()
 
 	// 删除 cookie 文件
 	cookiePath := filepath.Join(dataDir, "cookie")
@@ -1339,6 +1410,8 @@ type PlaylistInfo struct {
 	SongCount int    `json:"songCount"`
 	CoverUrl  string `json:"coverUrl"`
 	CreatorId int64  `json:"creatorId"`
+	// SpecialType: 网易云歌单类型，5 =「我喜欢的音乐」（收藏到歌单时要排除它，与红心重复）
+	SpecialType int `json:"specialType"`
 }
 
 //export NeteaseGetUserPlaylists
@@ -1347,7 +1420,8 @@ type PlaylistInfo struct {
 // offset: 偏移量
 // 返回: JSON 数组字符串，包含歌单信息和是否有更多 {"playlists": [...], "hasMore": bool}
 func NeteaseGetUserPlaylists(limit C.int, offset C.int) *C.char {
-	if currentUser == nil || currentUser.UserId == 0 {
+	uid := loggedInUid() // 锁内取快照：currentUser 可能被其他线程的 invalidateSession 随时置空
+	if uid == 0 {
 		lastError = "Not logged in"
 		return nil
 	}
@@ -1360,7 +1434,7 @@ func NeteaseGetUserPlaylists(limit C.int, offset C.int) *C.char {
 
 	// 直接使用 service API 获取更完整的歌单信息
 	userPlaylists := service.UserPlaylistService{
-		Uid:    strconv.FormatInt(currentUser.UserId, 10),
+		Uid:    strconv.FormatInt(uid, 10),
 		Limit:  strconv.Itoa(limitVal),
 		Offset: strconv.Itoa(offsetVal),
 	}
@@ -1388,6 +1462,9 @@ func NeteaseGetUserPlaylists(limit C.int, offset C.int) *C.char {
 		}
 		if creatorId, err := jsonparser.GetInt(value, "userId"); err == nil {
 			p.CreatorId = creatorId
+		}
+		if specialType, err := jsonparser.GetInt(value, "specialType"); err == nil {
+			p.SpecialType = int(specialType)
 		}
 		playlists = append(playlists, p)
 	}, "playlist")
@@ -1499,7 +1576,8 @@ func NeteaseGetPlaylistSongs(playlistId C.longlong, getAll C.int) *C.char {
 // keyword: 搜索关键词 (支持 | 分隔多个关键词)
 // 返回: JSON 数组字符串，包含匹配的歌单信息
 func NeteaseSearchPlaylistsByKeyword(keywordC *C.char) *C.char {
-	if currentUser == nil || currentUser.UserId == 0 {
+	uid := loggedInUid() // 锁内取快照：currentUser 可能被其他线程的 invalidateSession 随时置空
+	if uid == 0 {
 		lastError = "Not logged in"
 		return nil
 	}
@@ -1528,7 +1606,7 @@ func NeteaseSearchPlaylistsByKeyword(keywordC *C.char) *C.char {
 	offset := 0
 	for {
 		userPlaylists := service.UserPlaylistService{
-			Uid:    strconv.FormatInt(currentUser.UserId, 10),
+			Uid:    strconv.FormatInt(uid, 10),
 			Limit:  "50",
 			Offset: strconv.Itoa(offset),
 		}

@@ -110,6 +110,7 @@ extern char* NeteaseGetDailySongs(void);
 extern char* NeteaseGetPersonalFM(void);
 extern int NeteaseFMTrash(long long int songId);
 extern char* NeteaseGetSongLyric(long long int songId);
+extern char* NeteaseGetSongLyricBundle(long long int songId);
 extern int NeteaseLogout(void);
 extern char* NeteaseQRGetKey(void);
 extern char* NeteaseQRCheckStatus(void);
